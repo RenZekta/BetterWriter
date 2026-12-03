@@ -36,6 +36,10 @@ pub fn write_mscz(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
 
 /// Writes `project` as an uncompressed MuseScore 4 score.
 pub fn write_mscx(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
+    // Loops the file cannot hold (sharing a bar, or not shared by the
+    // tracks) are written out bar by bar.
+    let unrolled = project.unrolled_for_export().map_err(FormatError::Incompatible)?;
+    let project = unrolled.as_ref().unwrap_or(project);
     let song = score::prepare(project)?;
     Ok(mscx(&song).into_bytes())
 }
@@ -298,6 +302,22 @@ fn write_staff(xml: &mut Xml, song: &ExportSong, index: usize, exported: &score:
             xml.close("TimeSig");
             previous_signature = Some(grid.signature);
         }
+        // An alternate ending is a volta bracket over its run of bars: it
+        // starts in the first bar and ends after the last.
+        let ending_run = || {
+            (bar_index..song.grid.len())
+                .take_while(|&at| song.grid[at].ending == grid.ending)
+                .count()
+        };
+        let starts_ending = grid.ending > 0 && (bar_index == 0 || song.grid[bar_index - 1].ending != grid.ending);
+        if starts_ending {
+            xml.open_with("Spanner", &[("type", "Volta".to_owned())]);
+            xml.open("Volta");
+            xml.text("endings", grid.ending);
+            xml.close("Volta");
+            write_location(xml, "next", ending_run() as i64, 0);
+            xml.close("Spanner");
+        }
 
         let whole_bar_rest = bar.beats.len() == 1 && bar.beats[0].notes.is_empty();
         let mut pending: Vec<(Tick, f32)> = if index == 0 {
@@ -409,6 +429,16 @@ fn write_staff(xml: &mut Xml, song: &ExportSong, index: usize, exported: &score:
                 }
             }
             cursor += 1;
+        }
+        if grid.ending > 0 && song.grid.get(bar_index + 1).is_none_or(|next| next.ending != grid.ending) {
+            let first = (0..=bar_index)
+                .rev()
+                .take_while(|&at| song.grid[at].ending == grid.ending)
+                .last()
+                .unwrap_or(bar_index);
+            xml.open_with("Spanner", &[("type", "Volta".to_owned())]);
+            write_location(xml, "prev", -((bar_index - first + 1) as i64), 0);
+            xml.close("Spanner");
         }
         xml.close("voice");
         xml.close("Measure");
@@ -632,8 +662,8 @@ mod tests {
     fn repeats_carry_the_total_plays() {
         let mut project = single_track(&[(0, Q, 5, 0)]);
         project.tracks[0].bar_marks = vec![
-            BarMark { at_tick: 0, repeat_open: true, repeat_close: 0 },
-            BarMark { at_tick: Q * 4, repeat_open: false, repeat_close: 2 },
+            BarMark { at_tick: 0, repeat_open: true, repeat_close: 0, ..BarMark::default() },
+            BarMark { at_tick: Q * 4, repeat_open: false, repeat_close: 2, ..BarMark::default() },
         ];
         project.tracks[0].bar_count = project.tracks[0].bar_count.max(2);
         let xml = score_of(&project);

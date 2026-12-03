@@ -485,6 +485,7 @@ dependencies = [
  "vst3",
  "wmidi",
  "zip",
+ "zstd",
 ]
 
 [[package]]

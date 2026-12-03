@@ -17,6 +17,10 @@ use super::{
 
 /// Writes `project` as a Guitar Pro 7/8 file.
 pub fn write_gp(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
+    // Loops the file cannot hold (sharing a bar, or not shared by the
+    // tracks) are written out bar by bar.
+    let unrolled = project.unrolled_for_export().map_err(FormatError::Incompatible)?;
+    let project = unrolled.as_ref().unwrap_or(project);
     let song = score::prepare(project)?;
     let xml = gpif(&song);
 
@@ -336,6 +340,9 @@ fn write_master_bars(xml: &mut Xml, song: &ExportSong, ids: &Ids) {
                 attributes.push(("count", (u32::from(bar.repeat_close) + 1).to_string()));
             }
             xml.empty_with("Repeat", &attributes);
+        }
+        if bar.ending > 0 {
+            xml.text("AlternateEndings", bar.ending);
         }
         xml.close("MasterBar");
     }
@@ -779,8 +786,8 @@ mod tests {
     fn repeat_signs_become_a_repeat_with_the_total_plays() {
         let mut project = single_track(&[(0, Q, 5, 0)]);
         project.tracks[0].bar_marks = vec![
-            BarMark { at_tick: 0, repeat_open: true, repeat_close: 0 },
-            BarMark { at_tick: Q * 4, repeat_open: false, repeat_close: 2 },
+            BarMark { at_tick: 0, repeat_open: true, repeat_close: 0, ..BarMark::default() },
+            BarMark { at_tick: Q * 4, repeat_open: false, repeat_close: 2, ..BarMark::default() },
         ];
         project.tracks[0].bar_count = project.tracks[0].bar_count.max(2);
         let xml = gpif_of(&project);

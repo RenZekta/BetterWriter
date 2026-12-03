@@ -59,10 +59,12 @@ pub enum ThemeElement {
     Fretboard,
     SelectedNotes,
     TempoAutomation,
+    /// The square brackets that mark repeats in brick view.
+    RepeatBrackets,
 }
 
 impl ThemeElement {
-    pub const ALL: [ThemeElement; 8] = [
+    pub const ALL: [ThemeElement; 9] = [
         ThemeElement::Selection,
         ThemeElement::Cursor,
         ThemeElement::PlaybackLine,
@@ -71,6 +73,7 @@ impl ThemeElement {
         ThemeElement::Fretboard,
         ThemeElement::SelectedNotes,
         ThemeElement::TempoAutomation,
+        ThemeElement::RepeatBrackets,
     ];
 
     pub fn label(self) -> &'static str {
@@ -83,6 +86,7 @@ impl ThemeElement {
             ThemeElement::Fretboard => "Fretboard",
             ThemeElement::SelectedNotes => "Selected notes",
             ThemeElement::TempoAutomation => "Tempo automation",
+            ThemeElement::RepeatBrackets => "Repeat brackets",
         }
     }
 
@@ -96,6 +100,7 @@ impl ThemeElement {
             ThemeElement::Fretboard => "fretboard",
             ThemeElement::SelectedNotes => "selected_notes",
             ThemeElement::TempoAutomation => "tempo_automation",
+            ThemeElement::RepeatBrackets => "repeat_brackets",
         }
     }
 
@@ -306,6 +311,7 @@ pub struct EditorTheme {
     pub fretboard_color: Color32,
     pub note_selection_color: Color32,
     pub automation_color: Color32,
+    pub repeat_color: Color32,
     /// Whether the surfaces are dark, which decides the text colors.
     pub dark: bool,
 }
@@ -403,6 +409,7 @@ impl EditorTheme {
             fretboard_color: preset.color_of(ThemeElement::Fretboard),
             note_selection_color: preset.color_of(ThemeElement::SelectedNotes),
             automation_color: preset.color_of(ThemeElement::TempoAutomation),
+            repeat_color: preset.color_of(ThemeElement::RepeatBrackets),
             dark,
         }
     }

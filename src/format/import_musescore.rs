@@ -253,6 +253,7 @@ fn bars_of(staff: Option<&Node>, report: &mut Report) -> Vec<ImportedBar> {
     let mut bars = Vec::new();
     let mut signature = TimeSignature::new(4, 4);
     let Some(staff) = staff else { return bars };
+    let mut open_volta: Option<(u8, u32)> = None;
     for measure in staff.all("Measure") {
         let change = measure
             .all("voice")
@@ -276,7 +277,32 @@ fn bars_of(staff: Option<&Node>, report: &mut Report) -> Vec<ImportedBar> {
             report.skip("bars of a different length than the time signature (imported as bars of that length)");
         }
         let plays: u16 = measure.number_of("endRepeat").unwrap_or(2);
+        // A volta bracket starting here numbers this bar and the ones it spans.
+        let volta = measure
+            .all("voice")
+            .flat_map(|voice| voice.all("Spanner"))
+            .filter(|spanner| spanner.attribute("type") == Some("Volta"))
+            .find_map(|spanner| {
+                let endings = spanner.child("Volta")?.text_of("endings")?;
+                let mut numbers: Vec<u8> = endings.split(',').filter_map(|number| number.trim().parse().ok()).collect();
+                numbers.sort_unstable();
+                if numbers.len() > 1 {
+                    report.skip("alternate endings played on several repeats (kept for the first only)");
+                }
+                let span: u32 = spanner
+                    .child("next")
+                    .and_then(|next| next.child("location"))
+                    .and_then(|location| location.number_of("measures"))
+                    .unwrap_or(1);
+                Some((numbers.first().copied()?, span.max(1)))
+            });
+        if volta.is_some() {
+            open_volta = volta;
+        }
+        let ending = open_volta.map_or(0, |(number, _)| number);
+        open_volta = open_volta.and_then(|(number, left)| (left > 1).then_some((number, left - 1)));
         bars.push(ImportedBar {
+            ending,
             signature: shown,
             repeat_open: measure.child("startRepeat").is_some(),
             repeat_close: if measure.child("endRepeat").is_some() {
@@ -438,7 +464,7 @@ impl Walker<'_> {
                     self.active.remove(kind);
                 }
             }
-            "Tie" | "Slide" | "Glissando" | "Beam" => {}
+            "Tie" | "Slide" | "Glissando" | "Beam" | "Volta" => {}
             "Slur" => self.report.skip("slurs"),
             "HairPin" => self.report.skip("hairpins"),
             "Trill" => self.report.skip("trills"),

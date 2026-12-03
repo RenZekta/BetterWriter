@@ -72,7 +72,9 @@ impl EditCursor {
 /// How faint the notes of ghost tracks are drawn.
 const GHOST_NOTE_OPACITY: f32 = 0.35;
 
-const BAR_LEAD: f32 = 4.0;
+const BAR_LEAD: f32 = 10.0;
+/// Extra room after the barline for an open repeat sign (its lines and dots).
+const REPEAT_SIGN_LEAD: f32 = 16.0;
 /// Extra room after the barline for a time signature label.
 const SIGNATURE_LEAD: f32 = 24.0;
 const COLUMN_LEAD: f32 = 8.0;
@@ -181,6 +183,41 @@ impl StaffSystem {
         let (t0, x0) = bar.columns[next - 1];
         let (t1, x1) = bar.columns[next];
         x0 + (x1 - x0) * (tick - t0) as f32 / (t1 - t0).max(1) as f32
+    }
+
+    /// Where the playback line is at `position`. In beat layout it runs on
+    /// across the barline: from the last beat of a bar to the first beat of
+    /// the next, so it never jumps over the room a bar leaves for its signs
+    /// (`x_of` stops the last beat's stretch at the barline, which is right
+    /// for drawing note and line ends but would make the line teleport).
+    fn playhead_x(&self, position: f64, pixels_per_tick: f32) -> f32 {
+        let bar_at = self
+            .beat_bars
+            .iter()
+            .position(|bar| position >= bar.start as f64 && position < bar.end as f64);
+        let Some(index) = bar_at else {
+            return self.x_of_position(position, pixels_per_tick);
+        };
+        let first_x = |bar: &BeatBarLayout| bar.columns.first().map_or(bar.x + BAR_LEAD, |column| column.1);
+        let bar = &self.beat_bars[index];
+        let end_x = self
+            .beat_bars
+            .get(index + 1)
+            .map_or(bar.x + bar.width - 2.0, first_x);
+        let mut anchors: Vec<(f64, f32)> = bar.columns.iter().map(|&(tick, x)| (tick as f64, x)).collect();
+        if anchors.is_empty() {
+            anchors.push((bar.start as f64, first_x(bar)));
+        }
+        anchors.push((bar.end as f64, end_x));
+        if position <= anchors[0].0 {
+            return anchors[0].1;
+        }
+        let next = anchors.partition_point(|anchor| anchor.0 <= position).min(anchors.len() - 1);
+        let ((t0, x0), (t1, x1)) = (anchors[next - 1], anchors[next]);
+        if t1 <= t0 {
+            return x0;
+        }
+        x0 + (x1 - x0) * ((position - t0) / (t1 - t0)) as f32
     }
 
     /// Like `x_of` for a position between two ticks.
@@ -297,18 +334,71 @@ struct PageGeometry {
     first_top: f32,
     systems: Vec<StaffSystem>,
     metrics: SystemMetrics,
+    /// The track these rows belong to.
+    track_id: u64,
+    /// What each row's bends, dives and tuplet brackets add between this
+    /// track's notation and tab.
+    bands: Vec<pitch_editor::PitchBand>,
+    /// Stacked view: each row's blocks, one per stacked track in order, as
+    /// `(track id, block height)`. Empty otherwise.
+    blocks: Vec<Vec<(u64, f32)>>,
 }
 
 impl PageGeometry {
+    fn extra(&self, index: usize) -> f32 {
+        self.bands.get(index).map_or(0.0, pitch_editor::PitchBand::height)
+    }
+
+    /// Height of this track's own block of a row.
+    fn system_height(&self, index: usize) -> f32 {
+        self.metrics.height + self.extra(index)
+    }
+
+    /// Height of the whole row: in the stacked view, every stacked track's
+    /// block of it.
+    fn row_height(&self, index: usize) -> f32 {
+        self.blocks
+            .get(index)
+            .map_or_else(|| self.system_height(index), |row| row.iter().map(|block| block.1).sum())
+    }
+
+    fn row_top(&self, index: usize) -> f32 {
+        self.first_top + (0..index).map(|row| self.row_height(row)).sum::<f32>()
+    }
+
+    /// The top of this track's block of a row.
     fn system_top(&self, index: usize) -> f32 {
-        self.first_top + index as f32 * self.metrics.height
+        let lead: f32 = self.blocks.get(index).map_or(0.0, |row| {
+            row.iter().take_while(|block| block.0 != self.track_id).map(|block| block.1).sum()
+        });
+        self.row_top(index) + lead
+    }
+
+    /// The y of a row's first tab string.
+    fn tab_y(&self, index: usize) -> f32 {
+        self.system_top(index) + self.metrics.tab_offset + self.extra(index)
+    }
+
+    /// A row's top in page coordinates, before scrolling.
+    fn content_top(&self, index: usize) -> f32 {
+        PAGE_TOP_INSET + (0..index).map(|row| self.row_height(row)).sum::<f32>()
+    }
+
+    fn content_height(&self) -> f32 {
+        self.content_top(self.systems.len())
     }
 
     /// The row at screen height `y`; positions above or below the rows clamp
     /// to the first or last one.
     fn system_index_at(&self, y: f32) -> usize {
-        (((y - self.first_top) / self.metrics.height).floor().max(0.0) as usize)
-            .min(self.systems.len().saturating_sub(1))
+        let mut bottom = self.first_top;
+        for index in 0..self.systems.len() {
+            bottom += self.row_height(index);
+            if y < bottom {
+                return index;
+            }
+        }
+        self.systems.len().saturating_sub(1)
     }
 
     /// The row that contains `tick`, or the last row that starts before it.
@@ -317,6 +407,30 @@ impl PageGeometry {
             .iter()
             .rposition(|system| system.start_tick <= tick)
             .unwrap_or(0)
+    }
+}
+
+/// Distance between stacked repeat signs on one barline.
+const REPEAT_LEVEL_STEP: f32 = 9.0;
+/// Line width of a brick-view repeat bracket, a little over the barline's.
+const REPEAT_BRACKET_WIDTH: f32 = 1.75;
+/// How far a brick-view repeat bracket reaches past the first and last
+/// brick, or above the classic staff (room for ledger lines).
+const REPEAT_BRACKET_BRICK_MARGIN: f32 = 4.0;
+const REPEAT_BRACKET_STAFF_RISE: f32 = 16.0;
+/// How far the hooks of a brick-view repeat bracket reach into the bar.
+const REPEAT_BRACKET_HOOK: f32 = 7.0;
+/// How much taller each further stacked loop's bracket is, at each end.
+const REPEAT_BRACKET_STEP: f32 = 4.0;
+/// Height of an alternate ending's bracket above its row.
+const ENDING_BRACKET_HEIGHT: f32 = 22.0;
+
+/// The room the curves in the bars `row` of `track` need.
+fn bar_row_band(track: &InstrumentTrack, spans: &[crate::core::bars::BarSpan], row: &std::ops::Range<usize>) -> pitch_editor::PitchBand {
+    let last = row.end.min(spans.len()).checked_sub(1);
+    match (spans.get(row.start), last.and_then(|index| spans.get(index))) {
+        (Some(first), Some(last)) => pitch_editor::PitchBand::of(track, first.start, last.end),
+        _ => pitch_editor::PitchBand::default(),
     }
 }
 
@@ -478,9 +592,20 @@ fn apply_note_drag(
         .count()
 }
 
+/// A close sign being edited: which one (by bar and place among the closes
+/// stacked there) and the number of repetitions typed so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepeatCloseDialog {
+    track_id: u64,
+    bar_start: Tick,
+    level: usize,
+    repetitions: u16,
+}
+
 /// The cursor's stretch cut into equal parts before anything is written in
 /// it; a note typed there fills every part. It is only editor state: moving
-/// the cursor away drops it.
+/// the cursor away drops it. `length` is the stretch it was cut at;
+/// `active_cursor_tuplet` follows the note length being entered instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CursorTuplet {
     track_id: u64,
@@ -635,6 +760,9 @@ pub struct BetterWriterApp {
     annotation_edit: Option<(u64, Tick, String)>,
     /// The tuplet window is open; the number is the part count picked.
     tuplet_dialog: Option<u8>,
+    /// The dialog that changes how often one loop is repeated, opened by a
+    /// right-click on a close sign.
+    repeat_close_dialog: Option<RepeatCloseDialog>,
     /// Wheel travel not yet turned into a note length step (Alt + wheel).
     length_scroll: f32,
     /// The cursor split into equal parts with no note written into it yet.
@@ -684,6 +812,9 @@ pub struct BetterWriterApp {
     /// as the bar it copies.
     timeline_selection: BTreeSet<BarRef>,
     timeline_anchor: Option<BarRef>,
+    /// The loop last picked by tier in the timeline, while the selection is
+    /// still exactly its bars.
+    timeline_loop: Option<timeline::LoopPick>,
     timeline_drag: Option<timeline::TimelineDrag>,
     current_file: Option<PathBuf>,
     /// The file the project came from, kept (even when it cannot be saved
@@ -740,6 +871,10 @@ pub struct BetterWriterApp {
     scroll_y: f32,
     /// Scroll the edit cursor's row into view on the next frame.
     reveal_cursor: bool,
+    /// The view settings that change the size of rows (view mode, notation,
+    /// stacked tracks) as of the last frame: when they change, the cursor is
+    /// brought back into view, as the layout moves under the scroll offset.
+    last_layout_state: Option<(EditorViewMode, bool, Vec<u64>)>,
     /// Scroll the track table to the selected track on the next frame.
     reveal_selected_track: bool,
     status: String,
@@ -752,7 +887,7 @@ pub struct BetterWriterApp {
     redo_stack: Vec<BwxProject>,
     time_signature_numerator: u8,
     /// Play count being typed for the repeat close at (track, bar start).
-    repeat_picker: Option<(u64, Tick, u16)>,
+    repeat_picker: Option<(u64, Tick, Vec<u16>)>,
     time_signature_denominator: u8,
     /// Lets the denominator be any whole number instead of a power of two.
     allow_irrational_time_signature: bool,
@@ -761,6 +896,9 @@ pub struct BetterWriterApp {
     /// a small text file next to the executable so the Start Menu's recent
     /// list survives across launches.
     recent_projects: Vec<PathBuf>,
+    /// Roll repeated stretches of identical bars into loops when a file from
+    /// another format is opened.
+    compact_imported_repeats: bool,
     new_project_dialog: Option<NewProjectDraft>,
     automation_editor: Option<AutomationEditorState>,
     /// The window editing one bend or one dive of the tremolo bar.
@@ -771,6 +909,14 @@ pub struct BetterWriterApp {
 }
 
 impl BetterWriterApp {
+    /// Opens the file named on the command line, the way "Open with" starts
+    /// the program.
+    pub fn open_file_from_args(&mut self) {
+        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from).filter(|path| path.is_file()) {
+            self.open_project_path(&path);
+        }
+    }
+
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let project = BwxProject::demo();
         let theme_store = load_theme_store();
@@ -806,6 +952,7 @@ impl BetterWriterApp {
             import_report: None,
             annotation_edit: None,
             tuplet_dialog: None,
+            repeat_close_dialog: None,
             length_scroll: 0.0,
             cursor_tuplet: None,
             note_clipboard: None,
@@ -829,6 +976,7 @@ impl BetterWriterApp {
             renaming_track: None,
             timeline_selection: BTreeSet::new(),
             timeline_anchor: None,
+            timeline_loop: None,
             timeline_drag: None,
             current_file: None,
             source_file: None,
@@ -855,6 +1003,7 @@ impl BetterWriterApp {
             scroll_y: 0.0,
             track_rows_scroll: 0.0,
             reveal_cursor: false,
+            last_layout_state: None,
             reveal_selected_track: false,
             status: "Type 0-9 to enter a fret, arrows to move, Enter to advance. \
                 See Help > Keyboard for all shortcuts."
@@ -869,6 +1018,7 @@ impl BetterWriterApp {
             allow_irrational_time_signature: false,
             screen: AppScreen::StartMenu,
             recent_projects: load_recent_projects(),
+            compact_imported_repeats: load_import_settings().compact_repeats,
             new_project_dialog: None,
             automation_editor: None,
             pitch_editor: None,
@@ -1818,6 +1968,14 @@ impl BetterWriterApp {
                     Some("bwx" | "tg" | "mscz" | "mscx")
                 );
                 self.project = import.project;
+                // A file from another format spells a repeated section out
+                // bar by bar, or loops it clumsily: roll such bars together.
+                let is_bwx = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("bwx"));
+                let compacted = if self.compact_imported_repeats && !is_bwx {
+                    self.project.compact_repeats()
+                } else {
+                    Default::default()
+                };
                 self.current_file = saves_in_place.then(|| path.to_path_buf());
                 self.source_file = Some(path.to_path_buf());
                 self.remember_recent_project(path);
@@ -1830,7 +1988,15 @@ impl BetterWriterApp {
                 } else {
                     ""
                 };
-                self.adopt_loaded_project(format!("Loaded {}{note}", path.display()));
+                let rolled = if compacted.loops > 0 {
+                    format!(
+                        ", {} repeated bars rolled into {} loop(s)",
+                        compacted.bars_removed, compacted.loops
+                    )
+                } else {
+                    String::new()
+                };
+                self.adopt_loaded_project(format!("Loaded {}{rolled}{note}", path.display()));
             }
             Err(err) => self.status = format!("Open failed: {err}"),
         }
@@ -1863,6 +2029,89 @@ impl BetterWriterApp {
 
     /// The window that picks into how many equal parts the selected notes,
     /// or the cursor, are cut.
+    /// Opens the repetitions dialog for the close sign `level` places in at
+    /// `bar_start`, on the number it has now.
+    fn open_repeat_close_dialog(&mut self, track_id: u64, bar_start: Tick, level: usize) {
+        let Some(extra) = self
+            .project
+            .track(track_id)
+            .and_then(|track| track.bar_mark_at(bar_start).closes().get(level).copied())
+        else {
+            return;
+        };
+        self.repeat_close_dialog = Some(RepeatCloseDialog { track_id, bar_start, level, repetitions: extra });
+    }
+
+    fn show_repeat_close_dialog(&mut self, ctx: &egui::Context) {
+        if self.repeat_close_dialog.is_none() {
+            return;
+        }
+        self.floating_window(
+            ctx,
+            floating::WindowSpec::new("repeat_close_window", "Close Repeat", Vec2::new(320.0, 130.0), Vec2::new(260.0, 110.0)),
+            |app, ui| app.repeat_close_dialog_ui(ui),
+            |app, _| app.repeat_close_dialog = None,
+        );
+    }
+
+    /// Like TuxGuitar's Close Repeat: the number of repetitions, then OK,
+    /// Clean (take the close sign off) or Cancel.
+    fn repeat_close_dialog_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(mut dialog) = self.repeat_close_dialog else {
+            return;
+        };
+        let range = 1..=crate::core::bars::MAX_REPEAT_COUNT;
+        let (mut ok, mut clean, mut cancel) = (false, false, false);
+        ui.horizontal(|ui| {
+            ui.label("Number of repetitions:");
+            let mut repetitions = i32::from(dialog.repetitions);
+            let response = ui.add(egui::DragValue::new(&mut repetitions).range(i32::from(*range.start())..=i32::from(*range.end())));
+            wheel_step(ui, &response, &mut repetitions, i32::from(*range.start()), i32::from(*range.end()));
+            dialog.repetitions = repetitions.clamp(i32::from(*range.start()), i32::from(*range.end())) as u16;
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                ok = true;
+            }
+        });
+        ui.weak("Type a number, drag it or scroll over it.");
+        ui.horizontal(|ui| {
+            ok |= ui.button("OK").clicked();
+            clean |= ui.button("Clean").on_hover_text("Take this close sign off").clicked();
+            cancel |= ui.button("Cancel").clicked();
+        });
+        self.repeat_close_dialog = Some(dialog);
+        if !(ok || clean || cancel) {
+            return;
+        }
+        self.repeat_close_dialog = None;
+        if cancel {
+            return;
+        }
+        let RepeatCloseDialog { track_id, bar_start, level, repetitions } = dialog;
+        self.edit_bar_marks(
+            track_id,
+            bar_start,
+            |track, bar| {
+                let mut closes = track.bar_mark_at(bar).closes();
+                if level < closes.len() {
+                    if clean {
+                        closes.remove(level);
+                    } else {
+                        closes[level] = repetitions;
+                    }
+                    track.set_closes(bar, &closes);
+                }
+            },
+            |track, bar| {
+                let number = track.bar_index_at(bar) + 1;
+                if clean {
+                    format!("Repeat close removed from bar {number}.")
+                } else {
+                    format!("Bar {number} repeats {repetitions} more time(s).")
+                }
+            },
+        );
+    }
+
     fn show_tuplet_dialog(&mut self, ctx: &egui::Context) {
         if self.tuplet_dialog.is_none() {
             return;
@@ -1922,11 +2171,7 @@ impl BetterWriterApp {
         if ids.is_empty() {
             let start = self.cursor.tick.max(0);
             let length = self.entry_ticks();
-            let fits = self.project.track(track_id).is_some_and(|track| {
-                length / Tick::from(parts) >= crate::core::tuplets::MIN_PART_TICKS
-                    && start + length <= track.measure_bounds_at(start).1
-            });
-            if fits {
+            if self.split_cursor_fits(track_id, start, length, parts) {
                 self.cursor_tuplet = Some(CursorTuplet { track_id, start, length, parts });
                 self.status = format!(
                     "Cursor split into {parts}: type a fret to write all {parts} parts. Move the cursor to cancel."
@@ -2159,6 +2404,9 @@ impl BetterWriterApp {
                 if let Some(note) = pitch_envelope_note(path, &self.project) {
                     self.status.push_str(note);
                 }
+                if let Some(note) = stacked_repeat_note(path, &self.project) {
+                    self.status.push_str(note);
+                }
                 self.remember_recent_project(path);
             }
             Err(err) => self.status = format!("Save failed: {err}"),
@@ -2191,7 +2439,12 @@ impl BetterWriterApp {
             return;
         };
         self.status = match format::export_project(&path, &self.project) {
-            Ok(()) => format!("Exported {}{}", path.display(), pitch_envelope_note(&path, &self.project).unwrap_or("")),
+            Ok(()) => format!(
+                "Exported {}{}{}",
+                path.display(),
+                pitch_envelope_note(&path, &self.project).unwrap_or(""),
+                stacked_repeat_note(&path, &self.project).unwrap_or(""),
+            ),
             Err(err) => format!("Export failed: {err}"),
         };
     }
@@ -2384,6 +2637,17 @@ impl BetterWriterApp {
             return false;
         };
         let bar_start = track.measure_bounds_at(self.cursor.tick).0;
+        self.edit_bar_marks(track_id, bar_start, edit, message)
+    }
+
+    /// Runs one edit of a bar's repeat signs as an undo step.
+    fn edit_bar_marks(
+        &mut self,
+        track_id: u64,
+        bar_start: Tick,
+        edit: impl FnOnce(&mut InstrumentTrack, Tick),
+        message: impl FnOnce(&InstrumentTrack, Tick) -> String,
+    ) -> bool {
         let before = self.project.clone();
         if let Some(track) = self.project.track_mut(track_id) {
             edit(track, bar_start);
@@ -2399,45 +2663,133 @@ impl BetterWriterApp {
         true
     }
 
+    /// `[` opens a loop at the cursor's bar when there is none, closes the
+    /// bar's only loop, and takes one off a stack of several.
     fn toggle_repeat_open(&mut self) -> bool {
+        let (opens, _) = self.repeat_marks_at_cursor();
+        self.set_open_count_at_cursor(opens.saturating_sub(1).max(u8::from(opens == 0)))
+    }
+
+    fn set_open_count_at_cursor(&mut self, count: u8) -> bool {
         self.edit_cursor_bar_marks(
-            |track, bar| {
-                let open = track.bar_mark_at(bar).repeat_open;
-                track.set_repeat_open(bar, !open);
-            },
+            |track, bar| track.set_open_count(bar, count),
             |track, bar| {
                 let number = track.bar_index_at(bar) + 1;
-                if track.bar_mark_at(bar).repeat_open {
-                    format!("Repeat open at bar {number}.")
-                } else {
-                    format!("Repeat open removed from bar {number}.")
+                match track.bar_mark_at(bar).open_count() {
+                    0 => format!("Repeat open removed from bar {number}."),
+                    1 => format!("Repeat open at bar {number}."),
+                    several => format!("{several} loops open at bar {number}."),
                 }
             },
         )
     }
 
-    /// `]` adds a close that plays the region twice, or removes the close.
+    /// `]` adds a close that plays the region twice, or takes off the
+    /// outermost close of the bar.
     fn toggle_repeat_close(&mut self) -> bool {
-        let existing = self.project.track(self.selected_track_id).is_some_and(|track| {
-            track
-                .bar_mark_at(track.measure_bounds_at(self.cursor.tick).0)
-                .repeat_close
-                > 0
-        });
-        self.set_repeat_close_at_cursor(if existing { 0 } else { 1 })
+        let mut closes = self.closes_at_cursor();
+        if closes.is_empty() {
+            closes.push(1);
+        } else {
+            closes.pop();
+        }
+        self.set_closes_at_cursor(&closes)
     }
 
-    fn set_repeat_close_at_cursor(&mut self, repeats: u16) -> bool {
+    /// Extra plays of each loop closing at the cursor's bar, inner first.
+    fn closes_at_cursor(&self) -> Vec<u16> {
+        self.project.track(self.selected_track_id).map_or_else(Vec::new, |track| {
+            track.bar_mark_at(track.measure_bounds_at(self.cursor.tick).0).closes()
+        })
+    }
+
+    fn set_closes_at_cursor(&mut self, closes: &[u16]) -> bool {
         self.edit_cursor_bar_marks(
-            |track, bar| track.set_repeat_close(bar, repeats),
+            |track, bar| track.set_closes(bar, closes),
             |track, bar| {
                 let number = track.bar_index_at(bar) + 1;
-                match track.bar_mark_at(bar).repeat_close {
-                    0 => format!("Repeat close removed from bar {number}."),
-                    extra => format!("Repeat close at bar {number}: played {} times.", extra + 1),
+                let closes = track.bar_mark_at(bar).closes();
+                match closes.as_slice() {
+                    [] => format!("Repeat close removed from bar {number}."),
+                    [extra] => format!("Repeat close at bar {number}: played {} times.", extra + 1),
+                    several => format!("{} repeat closes at bar {number}.", several.len()),
                 }
             },
         )
+    }
+
+    /// The loop at the cursor's bar and its endings, when the bar is in a
+    /// loop or in an ending.
+    fn ending_layout_at_cursor(&self) -> Option<crate::core::bars::EndingLayout> {
+        let track = self.project.track(self.selected_track_id)?;
+        track.ending_layout(track.bar_index_at(self.cursor.tick.max(0)) as usize)
+    }
+
+    fn ending_number_at_cursor(&self) -> u8 {
+        self.project.track(self.selected_track_id).map_or(0, |track| {
+            track.bar_mark_at(track.measure_bounds_at(self.cursor.tick).0).ending
+        })
+    }
+
+    /// Runs one edit of the cursor bar's alternate endings as an undo step.
+    /// `edit` returns the status text, or `None` when nothing changed.
+    fn edit_cursor_endings(
+        &mut self,
+        edit: impl FnOnce(&mut BwxProject, u64, usize) -> Option<String>,
+    ) -> bool {
+        let track_id = self.selected_track_id;
+        let Some(track) = self.project.track(track_id) else {
+            return false;
+        };
+        let bar = track.bar_index_at(self.cursor.tick.max(0)) as usize;
+        let before = self.project.clone();
+        let Some(message) = edit(&mut self.project, track_id, bar) else {
+            self.status = "Put the cursor inside a loop to edit its alternate endings.".to_owned();
+            return false;
+        };
+        if self.project == before {
+            return false;
+        }
+        self.record_project_edit(before);
+        if let Some(track) = self.project.track(track_id) {
+            self.cursor.tick = self.cursor.tick.min(track.bars_end_tick().saturating_sub(1)).max(0);
+        }
+        self.refresh_after_edit(track_id);
+        self.status = message;
+        true
+    }
+
+    /// Adds the next alternate ending of the loop around the cursor: the
+    /// first time it makes the bars from the cursor's to the loop's close the
+    /// first ending and adds the second after the loop.
+    fn add_alternate_ending_at_cursor(&mut self) -> bool {
+        self.edit_cursor_endings(|project, track_id, bar| {
+            let number = project.track(track_id)?.ending_layout(bar)?.next_number();
+            project.add_alternate_ending(track_id, bar)?;
+            Some(format!("Added alternate ending {number}."))
+        })
+    }
+
+    fn clear_alternate_endings_at_cursor(&mut self, remove_bars: bool) -> bool {
+        self.edit_cursor_endings(|project, track_id, bar| {
+            project.track(track_id)?.ending_layout(bar)?;
+            project.clear_alternate_endings(track_id, bar, remove_bars).then(|| {
+                if remove_bars {
+                    "Removed the alternate endings with their bars.".to_owned()
+                } else {
+                    "Removed the alternate endings; their bars stay.".to_owned()
+                }
+            })
+        })
+    }
+
+    fn delete_alternate_ending_at_cursor(&mut self) -> bool {
+        self.edit_cursor_endings(|project, track_id, bar| {
+            project.track(track_id)?.ending_layout(bar)?;
+            project
+                .delete_alternate_ending(track_id, bar)
+                .then(|| "Deleted the alternate ending.".to_owned())
+        })
     }
 
     /// Renames a track as one undo step. An empty name keeps the old one.
@@ -2569,19 +2921,20 @@ impl BetterWriterApp {
     /// Stacked view: a press on a track's staff makes that track the one
     /// edited.
     fn focus_stacked_track_at(&mut self, pos: Pos2, page: Rect) {
-        let stacked = self.multi_view_tracks();
-        let Some((_, row_height)) = self.band_of(self.selected_track_id) else {
+        let Some(track) = self.canvas_track() else {
             return;
         };
-        let base = page.top() + PAGE_TOP_INSET - self.scroll_y;
-        let within = if pos.y < base { 0.0 } else { (pos.y - base) % row_height };
-        let mut offset = 0.0_f32;
-        let mut hit = stacked.last().copied();
-        for id in &stacked {
-            let strings = self.project.track(*id).map_or(6, |track| track.tuning.len());
-            offset += SystemMetrics::new(self.show_classic_notation, strings).height;
-            if within < offset {
-                hit = Some(*id);
+        let geometry = self.page_geometry(track, page);
+        let index = geometry.system_index_at(pos.y);
+        let Some(row) = geometry.blocks.get(index) else {
+            return;
+        };
+        let mut bottom = geometry.row_top(index);
+        let mut hit = row.last().map(|block| block.0);
+        for &(id, height) in row {
+            bottom += height;
+            if pos.y < bottom {
+                hit = Some(id);
                 break;
             }
         }
@@ -3090,11 +3443,24 @@ impl BetterWriterApp {
         }
     }
 
-    /// The split cursor, if it still sits where it was made.
-    fn active_cursor_tuplet(&self) -> Option<CursorTuplet> {
-        self.cursor_tuplet.filter(|split| {
-            split.track_id == self.selected_track_id && split.start == self.cursor.tick
+    /// Whether `parts` parts of `length` ticks from `start` stay inside one
+    /// bar and are long enough to write.
+    fn split_cursor_fits(&self, track_id: u64, start: Tick, length: Tick, parts: u8) -> bool {
+        self.project.track(track_id).is_some_and(|track| {
+            length / Tick::from(parts) >= crate::core::tuplets::MIN_PART_TICKS
+                && start + length <= track.measure_bounds_at(start).1
         })
+    }
+
+    /// The split cursor, if it still sits where it was made. It always spans
+    /// the note length being entered, and is hidden while that length does
+    /// not fit.
+    fn active_cursor_tuplet(&self) -> Option<CursorTuplet> {
+        let length = self.entry_ticks();
+        self.cursor_tuplet
+            .filter(|split| split.track_id == self.selected_track_id && split.start == self.cursor.tick)
+            .filter(|split| self.split_cursor_fits(split.track_id, split.start, length, split.parts))
+            .map(|split| CursorTuplet { length, ..split })
     }
 
     /// Enters the note under a fretboard click on the cursor's beat. A note
@@ -3351,20 +3717,29 @@ impl BetterWriterApp {
                 self.selected_note_id = None;
                 changed = true;
             }
+            // Ctrl+Shift+Up/Down moves a loop picked in the timeline out to
+            // the loop around it or in to the loop inside it.
+            let loop_key = i.modifiers.command && i.modifiers.shift && self.picked_loop().is_some();
+            if loop_key && i.key_pressed(egui::Key::ArrowUp) {
+                self.step_picked_loop(timeline::LoopStep::Outer);
+            } else if loop_key && i.key_pressed(egui::Key::ArrowDown) {
+                self.step_picked_loop(timeline::LoopStep::Inner);
+            }
             // Shift+Up/Down moves every selected note, single or area.
             let adjust_selection_fret = i.modifiers.shift
+                && !loop_key
                 && (self.selected_note_id.is_some() || !self.area_selected_note_ids.is_empty());
             // Alt+Shift moves a whole octave instead of a semitone.
             let fret_step = if i.modifiers.alt { OCTAVE_FRETS } else { 1 };
             if adjust_selection_fret && i.key_pressed(egui::Key::ArrowUp) {
                 changed |= self.adjust_selected_fret(fret_step);
-            } else if i.key_pressed(egui::Key::ArrowUp) {
+            } else if !loop_key && i.key_pressed(egui::Key::ArrowUp) {
                 self.move_cursor_string(1);
                 changed = true;
             }
             if adjust_selection_fret && i.key_pressed(egui::Key::ArrowDown) {
                 changed |= self.adjust_selected_fret(-fret_step);
-            } else if i.key_pressed(egui::Key::ArrowDown) {
+            } else if !loop_key && i.key_pressed(egui::Key::ArrowDown) {
                 self.move_cursor_string(-1);
                 changed = true;
             }
@@ -3521,6 +3896,13 @@ impl eframe::App for BetterWriterApp {
                     .show_inside(root, |ui| self.show_start_menu(ui));
             }
             AppScreen::Editor => {
+                // A cut cursor lasts only while the cursor stays where it was
+                // cut: leaving drops it for good, so coming back finds a plain one.
+                if self.cursor_tuplet.is_some_and(|split| {
+                    split.track_id != self.selected_track_id || split.start != self.cursor.tick
+                }) {
+                    self.cursor_tuplet = None;
+                }
                 // Pump keyboard input before any panel owns focus, so the canvas
                 // acts like a DAW piano-roll: keys write notes even while a menu
                 // is closed. Skipped while the New Project dialog is open so
@@ -3609,6 +3991,7 @@ impl eframe::App for BetterWriterApp {
         self.show_import_report(root.ctx());
         self.show_annotation_editor(root.ctx());
         self.show_tuplet_dialog(root.ctx());
+        self.show_repeat_close_dialog(root.ctx());
         self.show_pitch_editor(root.ctx());
         self.wake_windows_after_input(root.ctx());
     }
@@ -3698,6 +4081,18 @@ impl BetterWriterApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui
+                    .checkbox(&mut self.compact_imported_repeats, "Roll repeated bars into loops on import")
+                    .on_hover_text(
+                        "When opening a file from another format, bars that repeat exactly \
+                         (same notes, effects, texts, tuplets and tempo, on every track) become a loop. \
+                         Bars that differ in any way stay separate.",
+                    )
+                    .changed()
+                {
+                    save_import_settings(&ImportSettings { compact_repeats: self.compact_imported_repeats });
+                }
+                ui.separator();
                 if ui.button("Start Menu...").clicked() {
                     self.return_to_start_menu();
                     ui.close();
@@ -3707,20 +4102,26 @@ impl BetterWriterApp {
                 let hint = self.compatibility.warning.clone().unwrap_or_else(|| {
                     "Export as TuxGuitar, Guitar Pro, MIDI or MuseScore.".to_owned()
                 });
-                ui.add_enabled_ui(compatible, |ui| {
-                    if ui.button("Export...").clicked() {
-                        self.export_to_file();
-                        ui.close();
-                    }
-                })
-                .response
-                .on_disabled_hover_text(&hint);
+                let export = ui
+                    .add_enabled_ui(compatible, |ui| {
+                        if ui.button("Export...").clicked() {
+                            self.export_to_file();
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_disabled_hover_text(&hint);
+                if let Some(notice) = &self.compatibility.notice {
+                    export.on_hover_text(notice);
+                }
                 if !compatible {
                     ui.label(
                         egui::RichText::new(&hint)
                             .small()
                             .color(egui::Color32::from_rgb(170, 90, 60)),
                     );
+                } else if let Some(notice) = &self.compatibility.notice {
+                    ui.label(egui::RichText::new(notice).small().weak());
                 }
             });
             ui.menu_button("Edit", |ui| {
@@ -4563,7 +4964,7 @@ impl BetterWriterApp {
                         Pos2::new(rect.left() + 2.0, y),
                         Align2::LEFT_BOTTOM,
                         automation_value_text(lane, grid_value),
-                        FontId::monospace(9.0),
+                        FontId::proportional(9.0),
                         egui::Color32::from_gray(140),
                     );
                     grid_value += grid_step;
@@ -5005,28 +5406,82 @@ impl BetterWriterApp {
                     ] {
                         planned_palette_button(ui, &theme, icon, name);
                     }
-                    let (repeat_open, repeat_close) = self.repeat_marks_at_cursor();
-                    if palette_button(
+                    let (opens, close_count) = self.repeat_marks_at_cursor();
+                    let open = palette_button(
                         ui,
                         &theme,
                         PaletteIcon::RepeatOpen,
-                        repeat_open,
+                        opens > 0,
                         true,
-                        "Open repeat  ([)",
-                    )
-                    .clicked()
-                    {
-                        self.toggle_repeat_open();
+                        "Open repeat  ([)  -  right-click to add or delete stacked repeats",
+                    );
+                    let mut open_menu = false;
+                    if open.clicked() {
+                        // A stack of loops is ambiguous to toggle: ask.
+                        if opens > 1 {
+                            open_menu = true;
+                        } else {
+                            self.toggle_repeat_open();
+                        }
+                    } else if open.secondary_clicked() {
+                        if opens == 0 {
+                            self.toggle_repeat_open();
+                        } else {
+                            open_menu = true;
+                        }
                     }
+                    if open_menu {
+                        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&open));
+                    }
+                    egui::Popup::menu(&open)
+                        .open_memory(None::<egui::SetOpenCommand>)
+                        .show(|ui| self.show_repeat_open_menu(ui));
                     let close = palette_button(
                         ui,
                         &theme,
                         PaletteIcon::RepeatClose,
-                        repeat_close > 0,
+                        close_count > 0,
                         true,
                         "Close repeat  (])",
                     );
                     egui::Popup::menu(&close).show(|ui| self.show_repeat_close_picker(ui));
+                    let ending_number = self.ending_number_at_cursor();
+                    let ending = palette_button(
+                        ui,
+                        &theme,
+                        PaletteIcon::AlternateEnding,
+                        ending_number > 0,
+                        true,
+                        "Alternate ending  -  right-click for more",
+                    );
+                    let mut ending_menu = false;
+                    if ending.clicked() {
+                        match self.ending_layout_at_cursor() {
+                            None => {
+                                self.status =
+                                    "Put the cursor inside a loop to add an alternate ending.".to_owned();
+                            }
+                            // Inside an ending, or in a loop without any yet:
+                            // add the next one right away.
+                            Some(layout) if ending_number > 0 || !layout.has_endings() => {
+                                self.add_alternate_ending_at_cursor();
+                            }
+                            Some(_) => ending_menu = true,
+                        }
+                    } else if ending.secondary_clicked() {
+                        if self.ending_layout_at_cursor().is_some() {
+                            ending_menu = true;
+                        } else {
+                            self.status =
+                                "Put the cursor inside a loop to edit its alternate endings.".to_owned();
+                        }
+                    }
+                    if ending_menu {
+                        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&ending));
+                    }
+                    egui::Popup::menu(&ending)
+                        .open_memory(None::<egui::SetOpenCommand>)
+                        .show(|ui| self.show_alternate_ending_menu(ui));
                 });
                 palette_row(ui, |ui| {
                     if palette_button(
@@ -5250,52 +5705,118 @@ impl BetterWriterApp {
         );
     }
 
-    /// The repeat signs on the bar under the cursor: (open, extra plays).
-    fn repeat_marks_at_cursor(&self) -> (bool, u16) {
+    /// The repeat signs on the bar under the cursor: how many loops open
+    /// there and how many close there.
+    fn repeat_marks_at_cursor(&self) -> (u8, usize) {
         self.project
             .track(self.selected_track_id)
-            .map_or((false, 0), |track| {
+            .map_or((0, 0), |track| {
                 let mark = track.bar_mark_at(track.measure_bounds_at(self.cursor.tick).0);
-                (mark.repeat_open, mark.repeat_close)
+                (mark.open_count(), mark.closes().len())
             })
     }
 
-    /// How many times the region closed at the cursor's bar is played, typed
-    /// or dragged freely. Shared by the context menu and the palette.
+    /// Adds or takes off loops that open at the cursor's bar.
+    fn show_repeat_open_menu(&mut self, ui: &mut egui::Ui) {
+        let (opens, _) = self.repeat_marks_at_cursor();
+        ui.label(format!("{opens} repeat(s) open at this bar"));
+        let full = usize::from(opens) >= crate::core::project::MAX_STACKED_REPEATS;
+        if ui.add_enabled(!full, egui::Button::new("Add repeat")).clicked() {
+            self.set_open_count_at_cursor(opens + 1);
+            ui.close();
+        }
+        if ui.add_enabled(opens > 0, egui::Button::new("Delete repeat")).clicked() {
+            self.set_open_count_at_cursor(opens.saturating_sub(1));
+            ui.close();
+        }
+    }
+
+    /// How many times each loop closed at the cursor's bar is played, typed
+    /// or dragged freely, and a way to stack another close there. Shared by
+    /// the context menu and the palette.
     fn show_repeat_close_picker(&mut self, ui: &mut egui::Ui) {
         let Some(track) = self.project.track(self.selected_track_id) else {
             return;
         };
         let bar = track.measure_bounds_at(self.cursor.tick).0;
-        let existing = track.bar_mark_at(bar).repeat_close;
+        let existing = track.bar_mark_at(bar).closes();
         let key = (self.selected_track_id, bar);
-        let mut plays = match self.repeat_picker {
-            Some((id, at, plays)) if (id, at) == key => plays,
-            _ if existing > 0 => existing + 1,
-            _ => 2,
+        let mut plays: Vec<u16> = match &self.repeat_picker {
+            Some((id, at, plays)) if (*id, *at) == key => plays.clone(),
+            _ if !existing.is_empty() => existing.iter().map(|extra| extra + 1).collect(),
+            _ => vec![2],
         };
         ui.label("Closes the repeat at the bar containing the cursor");
-        ui.horizontal(|ui| {
-            ui.label("Play");
-            ui.add(
-                egui::DragValue::new(&mut plays)
-                    .range(2..=crate::core::bars::MAX_REPEAT_COUNT + 1)
-                    .suffix(" times"),
-            );
-        });
-        self.repeat_picker = Some((key.0, key.1, plays));
+        let several = plays.len() > 1;
+        let mut remove = None;
+        for (index, times) in plays.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(if several { format!("Loop {} plays", index + 1) } else { "Play".to_owned() });
+                ui.add(
+                    egui::DragValue::new(times)
+                        .range(2..=crate::core::bars::MAX_REPEAT_COUNT + 1)
+                        .suffix(" times"),
+                );
+                if several && ui.small_button("x").on_hover_text("Remove this close").clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            plays.remove(index);
+        }
+        if plays.len() < crate::core::project::MAX_STACKED_REPEATS
+            && ui.button("Add another close (outer loop)").clicked()
+        {
+            plays.push(2);
+        }
+        self.repeat_picker = Some((key.0, key.1, plays.clone()));
         ui.horizontal(|ui| {
             if ui.button("Apply").clicked() {
-                self.set_repeat_close_at_cursor(plays - 1);
+                let extra: Vec<u16> = plays.iter().map(|times| times - 1).collect();
+                self.set_closes_at_cursor(&extra);
                 self.repeat_picker = None;
                 ui.close();
             }
-            if existing > 0 && ui.button("Remove").clicked() {
-                self.set_repeat_close_at_cursor(0);
+            if !existing.is_empty() && ui.button("Remove").clicked() {
+                self.set_closes_at_cursor(&[]);
                 self.repeat_picker = None;
                 ui.close();
             }
         });
+    }
+
+    /// The alternate-ending actions for the loop around the cursor.
+    fn show_alternate_ending_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(layout) = self.ending_layout_at_cursor() else {
+            ui.label("Put the cursor inside a loop first");
+            return;
+        };
+        let ending = self.ending_number_at_cursor();
+        if ui.button(format!("Add alternate ending {}", layout.next_number())).clicked() {
+            self.add_alternate_ending_at_cursor();
+            ui.close();
+        }
+        if ui
+            .add_enabled(layout.has_endings(), egui::Button::new("Delete alternate endings (keep their bars)"))
+            .clicked()
+        {
+            self.clear_alternate_endings_at_cursor(false);
+            ui.close();
+        }
+        if !layout.later.is_empty()
+            && ui.button("Delete alternate endings with their bars").clicked()
+        {
+            self.clear_alternate_endings_at_cursor(true);
+            ui.close();
+        }
+        if ui
+            .add_enabled(ending > 0, egui::Button::new(format!("Delete alternate ending {ending}")))
+            .clicked()
+        {
+            self.delete_alternate_ending_at_cursor();
+            ui.close();
+        }
     }
 
     /// Numerator and denominator of the time signature applied to the bar
@@ -5941,7 +6462,7 @@ impl BetterWriterApp {
                 Pos2::new(frame.label_right, y),
                 Align2::RIGHT_CENTER,
                 string_label(pitch),
-                FontId::monospace(10.0),
+                FontId::proportional(10.0),
                 theme.fretboard_inlay,
             );
         }
@@ -5954,15 +6475,15 @@ impl BetterWriterApp {
                     Pos2::new((left + right) * 0.5, number_y),
                     Align2::CENTER_CENTER,
                     fret.to_string(),
-                    FontId::monospace(9.0),
+                    FontId::proportional(9.0),
                     theme.fretboard_inlay,
                 );
             }
         }
 
         let radius = frame.marker_radius();
-        // Proportional: the monospace face draws a dotted zero that reads as
-        // a dark mark inside the circle.
+        // The proportional face has a plain zero; a dotted one reads as a dark
+        // mark inside the circle.
         let label_font = FontId::proportional((radius * 1.5).clamp(9.0, 12.0));
         for (string, fret, onset) in markers {
             if string >= strings {
@@ -6142,6 +6663,14 @@ impl BetterWriterApp {
             return;
         };
         let max_scroll = self.max_scroll_y(track, page);
+        // A layout change (brick/tab view, notation on or off, stacked
+        // tracks) rearranges the rows under the same scroll offset, which
+        // can leave the cursor off the page: bring it back, as playback does.
+        let layout_state = (self.view_mode, self.show_classic_notation, self.multi_track_ids.clone());
+        if self.last_layout_state.as_ref() != Some(&layout_state) {
+            self.reveal_cursor |= self.last_layout_state.is_some();
+            self.last_layout_state = Some(layout_state);
+        }
         if self.reveal_cursor {
             self.reveal_cursor = false;
             self.scroll_cursor_into_view(page);
@@ -6308,22 +6837,33 @@ impl BetterWriterApp {
             self.focus_stacked_track_at(pos, track_rect);
             self.handle_canvas_click(pos, track_rect, false, additive);
         }
+        let mut over_close_sign = false;
         if response.secondary_clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            // Right-click only places the cursor on empty space; whatever is
-            // selected stays selected, so the menu acts on that selection.
             self.focus_stacked_track_at(pos, track_rect);
-            self.handle_canvas_click(pos, track_rect, true, false);
-            self.sync_time_signature_picker();
+            // A right-click on a close sign (or its count) edits that loop's
+            // repetitions instead of opening the score's menu.
+            if let Some((track_id, bar_start, level)) = self.repeat_close_at(pos, track_rect) {
+                over_close_sign = true;
+                self.open_repeat_close_dialog(track_id, bar_start, level);
+            } else {
+                // Right-click only places the cursor on empty space; whatever
+                // is selected stays selected, so the menu acts on that
+                // selection.
+                self.handle_canvas_click(pos, track_rect, true, false);
+                self.sync_time_signature_picker();
+            }
         }
         // `PopupCloseBehavior::CloseOnClickOutside` keeps nested controls
         // usable: egui's default `CloseOnClick` closes the menu on *any*
         // click, including one on a widget inside it. Menu items that should
         // close on click (most actions) do so via their own `ui.close()`.
-        egui::Popup::context_menu(&response)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.show_canvas_context_menu(ui));
+        if !over_close_sign {
+            egui::Popup::context_menu(&response)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.show_canvas_context_menu(ui));
+        }
 
         // Change the cursor to a resize icon when hovering a stretchable
         // edge of a selected note, so it's discoverable without dragging.
@@ -6413,7 +6953,7 @@ impl BetterWriterApp {
                 let fragment_start = note.abs_tick.max(origin);
                 let fragment_end = note_end.min(system_end);
                 let is_onset = note.abs_tick >= origin;
-                let tab_y = geometry.system_top(index) + geometry.metrics.tab_offset;
+                let tab_y = geometry.tab_y(index);
                 let right = (geometry.left + system.right_x(self.pixels_per_tick))
                     .min(geometry.right);
                 let rect = self.brick_fragment_rect(
@@ -6491,7 +7031,7 @@ impl BetterWriterApp {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         after.fret.to_string(),
-                        FontId::monospace(if rect.width() < 11.0 { 7.0 } else { 9.0 }),
+                        FontId::proportional(if rect.width() < 11.0 { 7.0 } else { 9.0 }),
                         egui::Color32::WHITE,
                     );
                 }
@@ -6525,7 +7065,7 @@ impl BetterWriterApp {
         } else {
             caption
         };
-        let galley = painter.layout_no_wrap(caption, FontId::monospace(11.0), egui::Color32::WHITE);
+        let galley = painter.layout_no_wrap(caption, FontId::proportional(11.0), egui::Color32::WHITE);
         let mut top_left = plan.pointer + Vec2::new(14.0, -24.0);
         top_left.x = top_left.x.min(page.right() - galley.size().x - 10.0).max(page.left());
         top_left.y = top_left.y.max(page.top() + 2.0);
@@ -6580,22 +7120,14 @@ impl BetterWriterApp {
             submenu(ui, "Time Signature...  (Ctrl+T)", |ui| {
                 self.show_time_signature_picker(ui);
             });
-            let (repeat_open, _) = self.repeat_marks_at_cursor();
-            if ui
-                .selectable_label(repeat_open, "Repeat Open  ([)")
-                .on_hover_text("Start of a repeated region")
-                .clicked()
-            {
-                self.toggle_repeat_open();
-                ui.close();
-            }
+            submenu(ui, "Repeat Open  ([)", |ui| self.show_repeat_open_menu(ui));
             submenu(ui, "Repeat Close  (])", |ui| self.show_repeat_close_picker(ui));
+            submenu(ui, "Alternate Endings", |ui| self.show_alternate_ending_menu(ui));
             for label in [
                 "Triplet Feel...  (Ctrl+/)",
                 "Free Time  (|)",
                 "Double Barline",
                 "Anacrusis (Pickup Bar)",
-                "Alternate Endings...",
                 "Directions...  (D)",
                 "Simile Marks",
                 "Multirest  (Ctrl+R)",
@@ -6840,24 +7372,53 @@ impl BetterWriterApp {
     fn page_geometry(&self, track: &InstrumentTrack, page: Rect) -> PageGeometry {
         let left = page.left() + PAGE_LEFT_INSET;
         let right = page.right() - PAGE_RIGHT_INSET;
+        let width = (right - left).max(40.0);
+        let metrics = SystemMetrics::new(self.show_classic_notation, track.tuning.len());
+        let stacked = self.multi_view_tracks();
+        let (systems, bands, blocks) = if stacked.contains(&track.id) {
+            let plan = self.multi_plan(&stacked, width);
+            let systems = self.layout_multi_systems(track, &plan);
+            // Every stacked track grows in the rows where it has curves, and
+            // the row grows by the sum.
+            let per_track: Vec<(u64, f32, Vec<pitch_editor::PitchBand>)> = stacked
+                .iter()
+                .filter_map(|&id| {
+                    let other = if id == track.id { track } else { self.project.track(id)? };
+                    let spans = other.bar_spans();
+                    let bands = plan.rows.iter().map(|row| bar_row_band(other, &spans, row)).collect();
+                    let height = SystemMetrics::new(self.show_classic_notation, other.tuning.len()).height;
+                    Some((id, height, bands))
+                })
+                .collect();
+            let blocks = (0..plan.rows.len())
+                .map(|row| per_track.iter().map(|(id, height, bands)| (*id, height + bands[row].height())).collect())
+                .collect();
+            let own = per_track.iter().find(|entry| entry.0 == track.id).map(|entry| entry.2.clone());
+            (systems, own.unwrap_or_default(), blocks)
+        } else {
+            let systems = self.layout_staff_systems(track, width);
+            let bands = systems
+                .iter()
+                .map(|system| pitch_editor::PitchBand::of(track, system.start_tick, system.start_tick + system.tick_span()))
+                .collect();
+            (systems, bands, Vec::new())
+        };
         PageGeometry {
             left,
             right,
-            first_top: page.top()
-                + PAGE_TOP_INSET
-                - self.scroll_y
-                + self.band_of(track.id).map_or(0.0, |(offset, _)| offset),
-            systems: self.layout_staff_systems(track, (right - left).max(40.0)),
-            metrics: self.system_metrics(track),
+            first_top: page.top() + PAGE_TOP_INSET - self.scroll_y,
+            systems,
+            metrics,
+            track_id: track.id,
+            bands,
+            blocks,
         }
     }
 
     /// The farthest the score can scroll before its last row leaves the page.
     fn max_scroll_y(&self, track: &InstrumentTrack, page: Rect) -> f32 {
         let geometry = self.page_geometry(track, page);
-        let content =
-            PAGE_TOP_INSET + geometry.systems.len() as f32 * geometry.metrics.height;
-        (content + PAGE_BOTTOM_PADDING - page.height()).max(0.0)
+        (geometry.content_height() + PAGE_BOTTOM_PADDING - page.height()).max(0.0)
     }
 
     /// Zooms the score by `factor` while keeping the staff row under `anchor`
@@ -6904,8 +7465,8 @@ impl BetterWriterApp {
         };
         let geometry = self.page_geometry(track, page);
         let row = geometry.system_index_of_tick(tick);
-        let top = PAGE_TOP_INSET + row as f32 * geometry.metrics.height;
-        let bottom = top + geometry.metrics.height;
+        let top = geometry.content_top(row);
+        let bottom = top + geometry.row_height(row);
         let mut scroll = self.scroll_y;
         if top < scroll + PAGE_TOP_INSET {
             scroll = (top - PAGE_TOP_INSET).max(0.0);
@@ -7068,25 +7629,6 @@ impl BetterWriterApp {
         }
     }
 
-    /// Where a track's band sits in a row of the stacked view: its distance
-    /// from the row top and the row's height. `None` outside that view.
-    fn band_of(&self, track_id: u64) -> Option<(f32, f32)> {
-        let stacked = self.multi_view_tracks();
-        if !stacked.contains(&track_id) {
-            return None;
-        }
-        let mut offset = 0.0_f32;
-        let mut found = 0.0_f32;
-        for id in &stacked {
-            if *id == track_id {
-                found = offset;
-            }
-            let strings = self.project.track(*id).map_or(6, |track| track.tuning.len());
-            offset += SystemMetrics::new(self.show_classic_notation, strings).height;
-        }
-        Some((found, offset))
-    }
-
     /// The rest policy used wherever rests are shown in tab view and in the
     /// classic staff: every gap is filled, in slots of the duration being
     /// entered, as TuxGuitar does.
@@ -7148,11 +7690,12 @@ impl BetterWriterApp {
                     self.beat_slot_width(next - tick)
                 })
                 .collect();
-            let lead = if signature_label_at(track, bounds.0) {
-                SIGNATURE_LEAD
-            } else {
-                BAR_LEAD
-            };
+            // Room after the barline for the signature and for a repeat sign,
+            // so the first notes sit clear of them.
+            let lead = bar_lead(
+                signature_label_at(track, bounds.0),
+                usize::from(track.bar_mark_at(bounds.0).open_count()),
+            );
             bars.push(NaturalBar {
                 bounds,
                 lead,
@@ -7446,13 +7989,9 @@ impl BetterWriterApp {
         track: &InstrumentTrack,
         stacked: bool,
     ) {
-        let PageGeometry {
-            left,
-            right,
-            first_top,
-            systems,
-            metrics,
-        } = self.page_geometry(track, page);
+        let geometry = self.page_geometry(track, page);
+        let (left, right, metrics) = (geometry.left, geometry.right, geometry.metrics);
+        let systems = &geometry.systems;
         let clef = Clef::for_track(track);
 
         // The ghost track belongs to editing one track; stacked tracks are
@@ -7464,16 +8003,20 @@ impl BetterWriterApp {
         ghost_painter.set_opacity(GHOST_NOTE_OPACITY);
 
         for (system_index, system) in systems.iter().enumerate() {
-            let top = first_top + system_index as f32 * metrics.height;
+            let top = geometry.system_top(system_index);
             if top > page.bottom() {
                 break;
             }
-            if top + metrics.height < page.top() {
+            if top + geometry.system_height(system_index) < page.top() {
                 continue;
             }
             let staff_y = top + metrics.staff_offset;
-            let tab_y = top + metrics.tab_offset;
+            let tab_y = geometry.tab_y(system_index);
             let tab_bottom = tab_y + metrics.tab_span();
+            // Brick view brackets enclose the bricks (and the staff, with its
+            // ledger lines, when shown) rather than ending on a string line;
+            // the labels of the row's repeats sit above them.
+            let (bracket_top, bracket_bottom) = self.bracket_span(staff_y, tab_y, tab_bottom);
             // Bar lines, tempo labels and the system's top edge start at the
             // classic staff when it's shown, otherwise at the first string.
             let system_top = if self.show_classic_notation {
@@ -7530,15 +8073,19 @@ impl BetterWriterApp {
             }
 
             // Tempo labels clear the tallest stems above the staff.
+            // Without the staff, the palm mute mark sits where the tempo marks
+            // would: they go up above it.
+            let band = geometry.bands.get(system_index).copied().unwrap_or_default();
+            let palm_mute_up = !self.show_classic_notation && band.has_palm_mute();
             let label_baseline = if self.show_classic_notation {
                 top + 20.0
             } else {
-                tab_y
+                top + metrics.tab_offset - if palm_mute_up { PALM_MUTE_LABEL_LIFT } else { 0.0 }
             };
             self.paint_tempo_labels(painter, left, label_baseline, system, track.id);
             self.paint_annotations(painter, left, label_baseline - 25.0, system, track);
-            self.paint_tuplet_brackets(painter, left, tab_y - 5.0, system, track);
-            self.paint_pitch_envelopes(painter, left, tab_y - 8.0, system, track);
+            self.paint_tuplet_brackets(painter, left, tab_y - pitch_editor::TUPLET_BRACKET_GAP, system, track);
+            self.paint_pitch_envelopes(painter, left, tab_y, system, track);
             if stacked {
                 painter.text(
                     Pos2::new(left + 2.0, top + 2.0),
@@ -7565,29 +8112,48 @@ impl BetterWriterApp {
                     self.theme.bar_stroke(),
                 );
                 let mark = track.bar_mark_at(bar_start);
-                if mark.repeat_open {
+                let bricks = !system.has_beat_layout();
+                let opens = mark.open_count();
+                // Labels start clear of a bracket's hook in brick view.
+                let label_inset = if bricks { REPEAT_BRACKET_HOOK + 3.0 } else { 4.0 };
+                let repeat_label_y =
+                    self.repeat_label_y(bricks, system_top, bracket_top, tab_y, &band);
+                // Brick view draws its brackets later, over the notes.
+                for level in (0..opens).filter(|_| !bricks) {
                     self.paint_repeat_sign(
-                        painter, x, true, system_top, tab_bottom, staff_y, tab_y, &metrics,
+                        painter, x, true, level, system_top, tab_bottom, staff_y, tab_y, &metrics,
                     );
                 }
-                if mark.repeat_close > 0 {
-                    let end_x = system
-                        .bars
-                        .get(bar_index + 1)
-                        .map_or(system_right, |_| {
-                            left + system.bar_x(bar_index + 1, self.pixels_per_tick)
-                        });
-                    self.paint_repeat_sign(
-                        painter, end_x, false, system_top, tab_bottom, staff_y, tab_y, &metrics,
-                    );
+                if opens > 1 {
                     painter.text(
-                        Pos2::new(end_x - 4.0, system_top - 8.0),
-                        Align2::RIGHT_CENTER,
-                        format!("x{}", mark.repeat_close as u32 + 1),
-                        FontId::monospace(11.0),
+                        Pos2::new(x + label_inset, repeat_label_y),
+                        Align2::LEFT_CENTER,
+                        format!("{opens} loops"),
+                        FontId::proportional(11.0),
                         self.theme.notation_foreground,
                     );
                 }
+                let end_x = system
+                    .bars
+                    .get(bar_index + 1)
+                    .map_or(system_right, |_| left + system.bar_x(bar_index + 1, self.pixels_per_tick));
+                for (level, extra) in mark.closes().into_iter().enumerate() {
+                    if !bricks {
+                        self.paint_repeat_sign(
+                            painter, end_x, false, level as u8, system_top, tab_bottom, staff_y, tab_y, &metrics,
+                        );
+                    }
+                    painter.text(
+                        Pos2::new(end_x - label_inset - level as f32 * 30.0, repeat_label_y),
+                        Align2::RIGHT_CENTER,
+                        format!("x{}", u32::from(extra) + 1),
+                        FontId::proportional(11.0),
+                        self.theme.notation_foreground,
+                    );
+                }
+                let ending_top = (if bricks { bracket_top } else { system_top })
+                    - if palm_mute_up { PALM_MUTE_LABEL_LIFT } else { 0.0 };
+                self.paint_ending_bracket(painter, track, system, bar_index, x, end_x, ending_top);
                 // Only label a bar where the signature actually *changes*
                 // (or the very first bar of the piece) - not every bar that
                 // happens to share the current signature.
@@ -7598,8 +8164,10 @@ impl BetterWriterApp {
                     // in front of the staff.
                     let label_x = if bar_index == 0 && !system.has_beat_layout() {
                         x - 12.0
+                    } else if mark.repeat_open && !system.has_beat_layout() {
+                        x + REPEAT_BRACKET_HOOK + 3.0
                     } else if mark.repeat_open {
-                        x + 18.0
+                        x + 18.0 + REPEAT_LEVEL_STEP * f32::from(mark.open_count() - 1)
                     } else {
                         x + 6.0
                     };
@@ -7607,7 +8175,7 @@ impl BetterWriterApp {
                         Pos2::new(label_x, signature_y),
                         Align2::LEFT_CENTER,
                         format!("{}\n{}", sig.numerator, sig.denominator),
-                        FontId::monospace(14.0),
+                        FontId::proportional(14.0),
                         self.theme.notation_foreground,
                     );
                 }
@@ -7647,6 +8215,9 @@ impl BetterWriterApp {
             }
             self.painting_ghost.set(false);
             self.paint_track_notes(painter, track, system, left, tab_y, system_right);
+            if !system.has_beat_layout() {
+                self.paint_repeat_brackets(painter, track, system, left, system_right, bracket_top, bracket_bottom);
+            }
 
             if self.tab_rhythm_shown() {
                 self.paint_tab_rhythm(painter, track, clef, system, left, tab_bottom);
@@ -7656,7 +8227,7 @@ impl BetterWriterApp {
                 && position >= system.start_tick as f64
                 && position < system_end_tick as f64
             {
-                let x = left + system.x_of_position(position, self.pixels_per_tick);
+                let x = left + system.playhead_x(position, self.pixels_per_tick);
                 painter.line_segment(
                     [
                         Pos2::new(x, system_top - PLAYBACK_LINE_OVERSHOOT),
@@ -7792,14 +8363,6 @@ impl BetterWriterApp {
                 ),
             ),
         )
-    }
-
-    fn system_metrics(&self, track: &InstrumentTrack) -> SystemMetrics {
-        let mut metrics = SystemMetrics::new(self.show_classic_notation, track.tuning.len());
-        if let Some((_, row_height)) = self.band_of(track.id) {
-            metrics.height = row_height;
-        }
-        metrics
     }
 
     /// The track the canvas lays out: the unrolled view when there is one,
@@ -8269,11 +8832,15 @@ impl BetterWriterApp {
     /// them, facing into the repeated bars. `opening` puts the dots on the
     /// right of the lines, a close sign puts them on the left.
     #[allow(clippy::too_many_arguments)]
+    /// One repeat sign on a barline. Stacked signs (`level` 1 and up) sit
+    /// further inside the bar, each a thin line and dots. (Brick view draws
+    /// brackets instead: `paint_repeat_brackets`.)
     fn paint_repeat_sign(
         &self,
         painter: &egui::Painter,
         x: f32,
         opening: bool,
+        level: u8,
         system_top: f32,
         tab_bottom: f32,
         staff_y: f32,
@@ -8283,26 +8850,190 @@ impl BetterWriterApp {
         let ink = self.theme.notation_foreground;
         let side = if opening { 1.0 } else { -1.0 };
         let (top, bottom) = (system_top, tab_bottom + 3.0);
+        let reach = REPEAT_LEVEL_STEP * f32::from(level);
+        if level == 0 {
+            painter.line_segment(
+                [Pos2::new(x + side * 2.5, top), Pos2::new(x + side * 2.5, bottom)],
+                Stroke::new(4.0_f32, ink),
+            );
+        }
         painter.line_segment(
-            [Pos2::new(x + side * 2.5, top), Pos2::new(x + side * 2.5, bottom)],
-            Stroke::new(4.0_f32, ink),
-        );
-        painter.line_segment(
-            [Pos2::new(x + side * 7.0, top), Pos2::new(x + side * 7.0, bottom)],
+            [Pos2::new(x + side * (7.0 + reach), top), Pos2::new(x + side * (7.0 + reach), bottom)],
             Stroke::new(1.2_f32, ink),
         );
-        let dot_x = x + side * 12.0;
-        let mut dots = |middle: f32, gap: f32| {
-            for offset in [-0.5_f32, 0.5] {
-                painter.circle_filled(Pos2::new(dot_x, middle + offset * gap), 2.0, ink);
-            }
-        };
-        dots(tab_y + metrics.tab_span() * 0.5, SystemMetrics::STRING_GAP);
+        let dot_x = x + side * (12.0 + reach);
+        for offset in [-0.5_f32, 0.5] {
+            let y = tab_y + metrics.tab_span() * 0.5 + offset * SystemMetrics::STRING_GAP;
+            painter.circle_filled(Pos2::new(dot_x, y), 2.0, ink);
+        }
         if self.show_classic_notation {
-            dots(
-                staff_y + SystemMetrics::STAFF_HEIGHT * 0.5,
-                SystemMetrics::STAFF_LINE_GAP * 2.0,
+            let middle = staff_y + SystemMetrics::STAFF_HEIGHT * 0.5;
+            for offset in [-0.5_f32, 0.5] {
+                let y = middle + offset * SystemMetrics::STAFF_LINE_GAP * 2.0;
+                painter.circle_filled(Pos2::new(dot_x, y), 2.0, ink);
+            }
+        }
+    }
+
+    /// Where a row's brick-view repeat brackets start and end vertically:
+    /// past the first and last brick (and above the staff, with its ledger
+    /// lines, when it is shown).
+    fn bracket_span(&self, staff_y: f32, tab_y: f32, tab_bottom: f32) -> (f32, f32) {
+        let reach = SystemMetrics::STRING_GAP * 0.5 + REPEAT_BRACKET_BRICK_MARGIN;
+        let top = if self.show_classic_notation { staff_y - REPEAT_BRACKET_STAFF_RISE } else { tab_y - reach };
+        (top, tab_bottom + reach)
+    }
+
+    /// The height of a row's repeat counts: over the signs, and over the
+    /// palm mute line when the staff is hidden and the row has one.
+    fn repeat_label_y(
+        &self,
+        bricks: bool,
+        system_top: f32,
+        bracket_top: f32,
+        tab_y: f32,
+        band: &pitch_editor::PitchBand,
+    ) -> f32 {
+        let base = if bricks { bracket_top } else { system_top } - 8.0;
+        if !self.show_classic_notation && band.has_palm_mute() {
+            base.min(tab_y - pitch_editor::palm_mute_gap(band.has_tuplets()) - 11.0)
+        } else {
+            base
+        }
+    }
+
+    /// The close sign or repeat count at `pos`, as its track, its bar and
+    /// its place among the closes stacked on that bar.
+    fn repeat_close_at(&self, pos: Pos2, page: Rect) -> Option<(u64, Tick, usize)> {
+        let track = self.canvas_track()?;
+        let geometry = self.page_geometry(track, page);
+        let index = geometry.system_index_at(pos.y);
+        let system = geometry.systems.get(index)?;
+        let metrics = geometry.metrics;
+        let staff_y = geometry.system_top(index) + metrics.staff_offset;
+        let tab_y = geometry.tab_y(index);
+        let tab_bottom = tab_y + metrics.tab_span();
+        let system_top = if self.show_classic_notation { staff_y } else { tab_y };
+        let bricks = !system.has_beat_layout();
+        let (bracket_top, bracket_bottom) = self.bracket_span(staff_y, tab_y, tab_bottom);
+        let band = geometry.bands.get(index).copied().unwrap_or_default();
+        let label_y = self.repeat_label_y(bricks, system_top, bracket_top, tab_y, &band);
+        let label_inset = if bricks { REPEAT_BRACKET_HOOK + 3.0 } else { 4.0 };
+        let (top, bottom) = if bricks { (bracket_top - 12.0, bracket_bottom + 12.0) } else { (system_top, tab_bottom + 3.0) };
+        for (bar_index, &(bar_start, _)) in system.bars.iter().enumerate() {
+            let closes = track.bar_mark_at(bar_start).closes();
+            if closes.is_empty() {
+                continue;
+            }
+            let end_x = geometry.left
+                + if bar_index + 1 < system.bars.len() {
+                    system.bar_x(bar_index + 1, self.pixels_per_tick)
+                } else {
+                    system.right_x(self.pixels_per_tick)
+                };
+            for level in 0..closes.len() {
+                // Over bricks the sign is a hairline on the barline; keep
+                // the hit to that, so a brick's end is still a brick.
+                let reach = if bricks { 3.0 } else { 9.0 + REPEAT_LEVEL_STEP * level as f32 };
+                let sign = Rect::from_min_max(Pos2::new(end_x - reach, top), Pos2::new(end_x + 3.0, bottom));
+                let label = Rect::from_center_size(
+                    Pos2::new(end_x - label_inset - level as f32 * 30.0 - 12.0, label_y),
+                    Vec2::new(30.0, 14.0),
+                );
+                if sign.contains(pos) || label.contains(pos) {
+                    return Some((track.id, bar_start, level));
+                }
+            }
+        }
+        None
+    }
+
+    /// Brick view's repeat marks: a square bracket for each loop, `[` at its
+    /// start and `]` at its end. A brick may start on the barline itself, so
+    /// the usual sign would sit on it; a bracket is the barline in the
+    /// theme's repeat color, running a little past the first and last brick
+    /// (and above the staff's ledger lines) with a hook at each end reaching
+    /// into the bar. It is drawn over the notes, and thin enough not
+    /// to hide a brick. Stacked loops are brackets that stand taller the
+    /// further out they are.
+    fn paint_repeat_brackets(
+        &self,
+        painter: &egui::Painter,
+        track: &InstrumentTrack,
+        system: &StaffSystem,
+        left: f32,
+        system_right: f32,
+        bracket_top: f32,
+        bracket_bottom: f32,
+    ) {
+        let stroke = Stroke::new(REPEAT_BRACKET_WIDTH, self.theme.repeat_color);
+        let bracket = |x: f32, opening: bool, level: usize| {
+            let lift = REPEAT_BRACKET_STEP * level as f32;
+            let (top, bottom) = (bracket_top - lift, bracket_bottom + lift);
+            let hook = x + if opening { REPEAT_BRACKET_HOOK } else { -REPEAT_BRACKET_HOOK };
+            painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], stroke);
+            painter.line_segment([Pos2::new(x, top), Pos2::new(hook, top)], stroke);
+            painter.line_segment([Pos2::new(x, bottom), Pos2::new(hook, bottom)], stroke);
+        };
+        for (bar_index, &(bar_start, _)) in system.bars.iter().enumerate() {
+            let mark = track.bar_mark_at(bar_start);
+            if mark.open_count() == 0 && mark.repeat_close == 0 {
+                continue;
+            }
+            for level in 0..usize::from(mark.open_count()) {
+                bracket(left + system.bar_x(bar_index, self.pixels_per_tick), true, level);
+            }
+            let end_x = system
+                .bars
+                .get(bar_index + 1)
+                .map_or(system_right, |_| left + system.bar_x(bar_index + 1, self.pixels_per_tick));
+            for level in 0..mark.closes().len() {
+                bracket(end_x, false, level);
+            }
+        }
+    }
+
+    /// The bracket and number of an alternate ending over the bars that
+    /// belong to it. A run of bars is drawn from its first bar in the row, and
+    /// a number is written where the ending starts.
+    fn paint_ending_bracket(
+        &self,
+        painter: &egui::Painter,
+        track: &InstrumentTrack,
+        system: &StaffSystem,
+        bar_index: usize,
+        x: f32,
+        end_x: f32,
+        system_top: f32,
+    ) {
+        let number = track.bar_mark_at(system.bars[bar_index].0).ending;
+        if number == 0 {
+            return;
+        }
+        let same_as = |index: usize| {
+            system.bars.get(index).is_some_and(|bar| track.bar_mark_at(bar.0).ending == number)
+        };
+        let starts = bar_index == 0 || !same_as(bar_index - 1);
+        let ends = !same_as(bar_index + 1);
+        let y = system_top - ENDING_BRACKET_HEIGHT;
+        let stroke = Stroke::new(1.2_f32, self.theme.notation_foreground);
+        painter.line_segment([Pos2::new(x + 1.0, y), Pos2::new(end_x - 1.0, y)], stroke);
+        if starts {
+            painter.line_segment([Pos2::new(x + 1.0, y), Pos2::new(x + 1.0, y + 8.0)], stroke);
+            painter.text(
+                Pos2::new(x + 5.0, y + 2.0),
+                Align2::LEFT_TOP,
+                format!("{number}."),
+                FontId::proportional(11.0),
+                self.theme.notation_foreground,
             );
+        }
+        // The last ending has no closing hook: its loop is not played again.
+        let last = track
+            .ending_layout(track.bar_index_at(system.bars[bar_index].0) as usize)
+            .is_some_and(|layout| layout.later.last().is_some_and(|(last, _)| *last == number));
+        if ends && !last {
+            painter.line_segment([Pos2::new(end_x - 1.0, y), Pos2::new(end_x - 1.0, y + 8.0)], stroke);
         }
     }
 
@@ -8320,11 +9051,28 @@ impl BetterWriterApp {
         tab_y: f32,
     ) {
         let system_end = system.start_tick + system.tick_span();
-        let y = tab_y - PALM_MUTE_HEIGHT;
         let color = self.theme.notation_foreground;
         // Brick view runs the line to the end of the last muted brick, tab
         // view to its fret number.
         let bricks = !system.has_beat_layout();
+        // A row's tuplet brackets sit nearest the string: the mark goes above
+        // them. Without the staff, a row's repeat brackets end just above the
+        // bricks, right where the line runs: lift it clear of those too.
+        let has_tuplets = track
+            .tuplets
+            .iter()
+            .any(|tuplet| tuplet.start >= system.start_tick && tuplet.start < system_end);
+        let under_brackets = bricks
+            && !self.show_classic_notation
+            && system.bars.iter().any(|&(start, _)| {
+                let mark = track.bar_mark_at(start);
+                mark.open_count() > 0 || mark.repeat_close > 0
+            });
+        let mut gap = pitch_editor::palm_mute_gap(has_tuplets);
+        if under_brackets {
+            gap = gap.max(SystemMetrics::STRING_GAP * 0.5 + REPEAT_BRACKET_BRICK_MARGIN + 7.0);
+        }
+        let y = tab_y - gap;
         let ends = track.palm_mute_ends();
         for (&(first, last), &note_end) in track.palm_mute_runs().iter().zip(&ends) {
             let reach = if bricks { note_end } else { last };
@@ -8540,8 +9288,7 @@ impl BetterWriterApp {
         } else {
             note.fret.to_string()
         };
-        // The monospace face draws a dotted zero, which reads as a mark inside
-        // the digit; the proportional face has a plain one.
+        // Every number in the app uses this face: it draws a plain zero.
         let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), text_color);
         let rect = Rect::from_center_size(Pos2::new(x, y), galley.size());
         // The backing patch keeps the string line from striking through the
@@ -8715,7 +9462,7 @@ impl BetterWriterApp {
                 note_rect.center(),
                 Align2::CENTER_CENTER,
                 note.fret.to_string(),
-                FontId::monospace(font_size),
+                FontId::proportional(font_size),
                 if selected {
                     egui::Color32::WHITE
                 } else {
@@ -8820,7 +9567,7 @@ impl BetterWriterApp {
                 cell.center(),
                 Align2::CENTER_CENTER,
                 fret.to_string(),
-                FontId::monospace(10.0),
+                FontId::proportional(10.0),
                 ghost,
             );
         }
@@ -8836,17 +9583,11 @@ impl BetterWriterApp {
             return None;
         }
         let track = self.canvas_track()?;
-        let PageGeometry {
-            left,
-            first_top,
-            systems,
-            metrics,
-            ..
-        } = self.page_geometry(track, page);
-        let system_index = (((pos.y - first_top) / metrics.height).floor().max(0.0) as usize)
-            .min(systems.len().saturating_sub(1));
-        let system = systems.get(system_index)?;
-        let tab_y = first_top + system_index as f32 * metrics.height + metrics.tab_offset;
+        let geometry = self.page_geometry(track, page);
+        let left = geometry.left;
+        let system_index = geometry.system_index_at(pos.y);
+        let system = geometry.systems.get(system_index)?;
+        let tab_y = geometry.tab_y(system_index);
 
         // Both a note's onset and a brick's continuation into this row (see
         // `paint_note_fragment`) are hits. If continuations weren't, a click
@@ -8908,24 +9649,19 @@ impl BetterWriterApp {
         let Some(track) = self.canvas_track() else {
             return Vec::new();
         };
-        let PageGeometry {
-            left,
-            first_top,
-            systems,
-            metrics,
-            ..
-        } = self.page_geometry(track, page);
+        let geometry = self.page_geometry(track, page);
+        let left = geometry.left;
 
         let mut hits = Vec::new();
-        for (system_index, system) in systems.iter().enumerate() {
-            let top = first_top + system_index as f32 * metrics.height;
+        for (system_index, system) in geometry.systems.iter().enumerate() {
+            let top = geometry.system_top(system_index);
             if top > page.bottom() {
                 break;
             }
-            if top + metrics.height < page.top() {
+            if top + geometry.system_height(system_index) < page.top() {
                 continue;
             }
-            let tab_y = top + metrics.tab_offset;
+            let tab_y = geometry.tab_y(system_index);
 
             for note in &track.notes {
                 let Some(note_rect) = self.note_hit_rect(note, system, left, tab_y) else {
@@ -9022,17 +9758,10 @@ impl BetterWriterApp {
         }
         let track = self.canvas_track()?;
 
-        let PageGeometry {
-            left,
-            first_top,
-            systems,
-            metrics,
-            ..
-        } = self.page_geometry(track, page);
-        let system_height = metrics.height;
-        let system_index = (((pos.y - first_top) / system_height).floor().max(0.0) as usize)
-            .min(systems.len().saturating_sub(1));
-        let system = systems.get(system_index)?;
+        let geometry = self.page_geometry(track, page);
+        let left = geometry.left;
+        let system_index = geometry.system_index_at(pos.y);
+        let system = geometry.systems.get(system_index)?;
         let system_origin_tick = system.start_tick;
         let system_end_tick = system_origin_tick + system.tick_span();
 
@@ -9353,17 +10082,10 @@ impl BetterWriterApp {
         let Some(track) = self.canvas_track() else {
             return;
         };
-        let PageGeometry {
-            left,
-            first_top,
-            systems,
-            metrics,
-            ..
-        } = self.page_geometry(track, page);
-        let system_height = metrics.height;
-        let system_index = (((pos.y - first_top) / system_height).floor().max(0.0) as usize)
-            .min(systems.len().saturating_sub(1));
-        let Some(system) = systems.get(system_index) else {
+        let geometry = self.page_geometry(track, page);
+        let left = geometry.left;
+        let system_index = geometry.system_index_at(pos.y);
+        let Some(system) = geometry.systems.get(system_index) else {
             return;
         };
         let system_origin_tick = system.start_tick;
@@ -9379,8 +10101,7 @@ impl BetterWriterApp {
                 None => snap_tick(clicked_tick, TICKS_PER_QUARTER / 4),
             }
         };
-        let tab_y =
-            first_top + system_index as f32 * system_height + metrics.tab_offset;
+        let tab_y = geometry.tab_y(system_index);
         let string_gap = SystemMetrics::STRING_GAP;
 
         let string_index = ((pos.y - tab_y + string_gap * 0.5) / string_gap)
@@ -9777,6 +10498,18 @@ fn paint_tie_arc(painter: &egui::Painter, from: Pos2, to: Pos2, color: egui::Col
 
 /// Whether the bar starting at `bar_start` gets a time signature label: the
 /// first bar of the piece and every bar where the signature changes.
+/// Room after a tab-view barline before the first column: a little for the
+/// notes to breathe, more for a time signature, and the width of however
+/// many open repeat signs are stacked there.
+fn bar_lead(signature_label: bool, opens: usize) -> f32 {
+    let sign_room = if opens > 0 {
+        REPEAT_SIGN_LEAD + REPEAT_LEVEL_STEP * (opens - 1) as f32
+    } else {
+        0.0
+    };
+    sign_room + if signature_label { SIGNATURE_LEAD } else { BAR_LEAD }
+}
+
 fn signature_label_at(track: &InstrumentTrack, bar_start: Tick) -> bool {
     bar_start == 0 || track.signature_at(bar_start - 1) != track.signature_at(bar_start)
 }
@@ -10027,6 +10760,45 @@ fn recent_projects_path() -> Option<PathBuf> {
         .map(|dir| dir.join("betterwriter_recent.txt"))
 }
 
+/// Options that shape how a file from another format is read, kept in a
+/// small `key=value` text file next to the executable, like the recent list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ImportSettings {
+    compact_repeats: bool,
+}
+
+fn import_settings_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|dir| dir.join("betterwriter_settings.txt"))
+}
+
+fn parse_import_settings(content: &str) -> ImportSettings {
+    let mut settings = ImportSettings::default();
+    for line in content.lines() {
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "compact_repeats"
+        {
+            settings.compact_repeats = value.trim().eq_ignore_ascii_case("true");
+        }
+    }
+    settings
+}
+
+fn load_import_settings() -> ImportSettings {
+    import_settings_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|content| parse_import_settings(&content))
+        .unwrap_or_default()
+}
+
+fn save_import_settings(settings: &ImportSettings) {
+    if let Some(path) = import_settings_path() {
+        let _ = std::fs::write(path, format!("compact_repeats={}\n", settings.compact_repeats));
+    }
+}
+
 fn load_recent_projects() -> Vec<PathBuf> {
     let Some(path) = recent_projects_path() else {
         return Vec::new();
@@ -10217,8 +10989,21 @@ fn wheel_notches(input: &egui::InputState, carry: &mut f32) -> i32 {
     steps
 }
 
-/// Lets the mouse wheel step a number box the pointer is over, one step per
-/// notch.
+/// What a file format does to loops it cannot hold (sharing a bar, or not
+/// shared by the tracks), as a note for the status line; `None` when the
+/// project has none, or the format keeps them (.bwx) or plays them out
+/// (MIDI). The score formats get them written out bar by bar in playing
+/// order. Alternate endings are kept by every score format.
+fn stacked_repeat_note(path: &Path, project: &BwxProject) -> Option<&'static str> {
+    let stacked = project.needs_unrolling_for_export();
+    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("bwx" | "mid" | "midi") => None,
+        _ if stacked => Some(" (this format cannot hold these loops as they are, so they were unrolled: written out bar by bar in playing order; only .bwx keeps the loops)"),
+        _ => None,
+    }
+}
+
 /// What a file format does to the project's bends and tremolo bar dives, as a
 /// note for the status line; `None` when the project has none or the format
 /// keeps them whole.
@@ -10234,6 +11019,8 @@ fn pitch_envelope_note(path: &Path, project: &BwxProject) -> Option<&'static str
     }
 }
 
+/// Lets the mouse wheel step a number box the pointer is over, one step per
+/// notch.
 fn wheel_step(ui: &egui::Ui, response: &egui::Response, value: &mut i32, min: i32, max: i32) {
     if !response.hovered() || response.dragged() {
         return;
@@ -10267,8 +11054,13 @@ fn planned_menu_item(ui: &mut egui::Ui, label: &str) {
     ui.add_enabled(false, egui::Button::new(label));
 }
 
-/// How far the palm mute line sits above the first tab string.
-const PALM_MUTE_HEIGHT: f32 = 9.0;
+/// How much the tempo marks and the ending brackets of a row move up to
+/// clear a palm mute mark when the staff is hidden.
+const PALM_MUTE_LABEL_LIFT: f32 = 14.0;
+
+/// How far the palm mute line sits above the first tab string: clear of the
+/// fret numbers and the bricks, which reach 7 px above it.
+const PALM_MUTE_HEIGHT: f32 = 16.0;
 
 const PALETTE_BUTTON: f32 = 22.0;
 const PALETTE_GAP: f32 = 2.0;
@@ -10516,6 +11308,76 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn tab_view_notes_start_clear_of_the_barline_and_its_repeat_signs() {
+        let plain = bar_lead(false, 0);
+        assert!(plain + COLUMN_LEAD >= 16.0, "notes sit a little in from the barline");
+        // An open repeat sign (lines and dots reach 14 px in) pushes them on.
+        assert!(bar_lead(false, 1) + COLUMN_LEAD > 14.0 + 4.0);
+        assert!(bar_lead(false, 2) > bar_lead(false, 1));
+        assert!(bar_lead(true, 1) > bar_lead(true, 0));
+        assert!(bar_lead(true, 0) > plain);
+    }
+
+    #[test]
+    fn the_import_settings_file_is_read_leniently() {
+        assert!(!parse_import_settings("").compact_repeats);
+        assert!(parse_import_settings("compact_repeats=true\n").compact_repeats);
+        assert!(parse_import_settings("other=1\n compact_repeats = TRUE ").compact_repeats);
+        assert!(!parse_import_settings("compact_repeats=maybe").compact_repeats);
+    }
+
+    #[test]
+    fn stacked_loops_are_reported_as_unrolled_for_score_formats_only() {
+        let mut project = BwxProject::demo();
+        assert!(stacked_repeat_note(Path::new("song.tg"), &project).is_none());
+        project.tracks[0].set_open_count(0, 2);
+        let note = stacked_repeat_note(Path::new("song.tg"), &project).unwrap();
+        assert!(note.contains("unrolled"));
+        assert!(stacked_repeat_note(Path::new("song.bwx"), &project).is_none());
+        assert!(stacked_repeat_note(Path::new("song.mid"), &project).is_none());
+    }
+
+    #[test]
+    fn the_playback_line_crosses_the_barline_smoothly_in_tab_view() {
+        let system = two_bar_beat_system();
+        let x = |position: f64| system.playhead_x(position, 0.1);
+        // On the beats it is where the beats are.
+        assert_eq!(x(0.0), 10.0);
+        assert_eq!(x(1920.0), 70.0);
+        assert_eq!(x(5760.0), 160.0);
+        // From the last beat of bar one it heads for the first beat of bar
+        // two, 40 px on, instead of stopping at the barline and jumping.
+        assert_eq!(x(3840.0), 110.0);
+        assert!((x(2880.0) - 90.0).abs() < 1e-3, "halfway through the last stretch");
+        let mut previous = x(0.0);
+        let mut biggest_step = 0.0_f32;
+        for tick in 1..7680 {
+            let now = x(f64::from(tick));
+            assert!(now >= previous, "the line never goes back (tick {tick})");
+            biggest_step = biggest_step.max(now - previous);
+            previous = now;
+        }
+        assert!(biggest_step < 0.1, "no tick moves it by more than a hair: {biggest_step}");
+    }
+
+    #[test]
+    fn the_playback_line_crosses_an_empty_bar_without_standing_still_then_jumping() {
+        let mut system = two_bar_beat_system();
+        system.beat_bars[0].columns.clear();
+        let x = |position: f64| system.playhead_x(position, 0.1);
+        let start = x(0.0);
+        let middle = x(1920.0);
+        let late = x(3800.0);
+        assert!(start < middle && middle < late && late < 110.0, "{start} {middle} {late}");
+    }
+
+    #[test]
+    fn the_last_bar_of_a_row_ends_at_its_barline() {
+        let system = two_bar_beat_system();
+        assert!((system.playhead_x(7679.0, 0.1) - 198.0).abs() < 0.1);
+    }
+
     fn two_bar_beat_system() -> StaffSystem {
         let mut system = StaffSystem::from_bars(vec![(0, 3840), (3840, 7680)]);
         system.beat_bars = vec![
@@ -10680,6 +11542,9 @@ mod tests {
                 StaffSystem::from_bars(vec![(15360, 19200)]),
             ],
             metrics: SystemMetrics::new(false, 6),
+            track_id: 1,
+            bands: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -10699,6 +11564,44 @@ mod tests {
         for row in 0..3 {
             assert_eq!(at_rest.system_top(row) - scrolled.system_top(row), 40.0);
         }
+    }
+
+    #[test]
+    fn rows_with_curves_are_taller_and_push_later_rows_down() {
+        let mut track = BwxProject::demo().tracks[0].clone();
+        track.tremolo_bar.clear();
+        track.add_dive(0, &crate::core::pitch::PitchEnvelope::dive(TICKS_PER_QUARTER, 4)).unwrap();
+        let mut geometry = three_row_geometry(100.0);
+        let band = pitch_editor::PitchBand::of(&track, 0, 3840);
+        assert!(band.height() > 0.0);
+        geometry.bands = vec![band, Default::default(), Default::default()];
+        let height = geometry.metrics.height;
+        assert_eq!(geometry.system_height(0), height + band.height());
+        assert_eq!(geometry.system_top(1), 100.0 + height + band.height());
+        assert_eq!(geometry.system_top(2), 100.0 + 2.0 * height + band.height());
+        assert_eq!(geometry.tab_y(0), 100.0 + geometry.metrics.tab_offset + band.height());
+        assert_eq!(geometry.tab_y(1), geometry.system_top(1) + geometry.metrics.tab_offset);
+        assert_eq!(geometry.system_index_at(100.0 + height + band.height() - 1.0), 0);
+        assert_eq!(geometry.system_index_at(100.0 + height + band.height() + 1.0), 1);
+        assert_eq!(geometry.content_height(), PAGE_TOP_INSET + 3.0 * height + band.height());
+    }
+
+    #[test]
+    fn a_stacked_row_holds_every_tracks_block_and_each_track_finds_its_own() {
+        let mut geometry = three_row_geometry(100.0);
+        geometry.track_id = 2;
+        geometry.blocks = vec![
+            vec![(1, 150.0), (2, 120.0)],
+            vec![(1, 150.0), (2, 140.0)],
+            vec![(1, 190.0), (2, 140.0)],
+        ];
+        geometry.bands = vec![Default::default(); 3];
+        assert_eq!(geometry.row_height(0), 270.0);
+        assert_eq!(geometry.system_top(0), 100.0 + 150.0);
+        assert_eq!(geometry.system_top(1), 100.0 + 270.0 + 150.0);
+        assert_eq!(geometry.system_top(2), 100.0 + 270.0 + 290.0 + 190.0);
+        assert_eq!(geometry.system_index_at(100.0 + 270.0 + 1.0), 1);
+        assert_eq!(geometry.content_height(), PAGE_TOP_INSET + 270.0 + 290.0 + 330.0);
     }
 
     #[test]

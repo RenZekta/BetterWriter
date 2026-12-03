@@ -144,6 +144,8 @@ struct MeasureHeader {
     tempo: u16,
     repeat_open: bool,
     repeat_close: u16,
+    /// The alternate ending of the bar, 0 for none.
+    ending: u8,
 }
 
 #[cfg(test)]
@@ -216,9 +218,16 @@ pub fn import_tg(bytes: &[u8]) -> Result<Import, FormatError> {
         if flags & MEASURE_HEADER_REPEAT_CLOSE != 0 {
             repeat_close = reader.read_i16()?.max(0) as u16;
         }
+        let mut ending = 0;
         if flags & MEASURE_HEADER_REPEAT_ALTERNATIVE != 0 {
-            let _ = reader.read_u8()?;
-            reader.report.skip("alternate endings");
+            // One bit per play of the repeat the bar is played on.
+            let plays = reader.read_u8()?;
+            if plays != 0 {
+                ending = plays.trailing_zeros() as u8 + 1;
+            }
+            if plays.count_ones() > 1 {
+                reader.report.skip("alternate endings played on several repeats (kept for the first only)");
+            }
         }
         if flags & MEASURE_HEADER_MARKER != 0 {
             reader.read_marker()?;
@@ -235,6 +244,7 @@ pub fn import_tg(bytes: &[u8]) -> Result<Import, FormatError> {
             tempo: last_tempo,
             repeat_open,
             repeat_close,
+            ending,
         });
         start += length;
     }
@@ -352,6 +362,9 @@ pub fn import_tg(bytes: &[u8]) -> Result<Import, FormatError> {
                 if header.repeat_close > 0 {
                     track.set_repeat_close(at, header.repeat_close);
                 }
+                if header.ending > 0 {
+                    track.set_ending(at, header.ending);
+                }
             }
         }
     }
@@ -383,6 +396,10 @@ pub fn import_tg(bytes: &[u8]) -> Result<Import, FormatError> {
 }
 
 pub fn write_tg(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
+    // Loops the file cannot hold (sharing a bar, or not shared by the
+    // tracks) are written out bar by bar.
+    let unrolled = project.unrolled_for_export().map_err(FormatError::Incompatible)?;
+    let project = unrolled.as_ref().unwrap_or(project);
     let song = score::prepare(project)?;
     let mut writer = TgWriter::default();
     writer.write_ubyte_string(TG_VERSION)?;
@@ -426,6 +443,9 @@ pub fn write_tg(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
         if bar.repeat_close > 0 {
             flags |= MEASURE_HEADER_REPEAT_CLOSE;
         }
+        if (1..=8).contains(&bar.ending) {
+            flags |= MEASURE_HEADER_REPEAT_ALTERNATIVE;
+        }
         writer.write_u8(flags);
         if flags & MEASURE_HEADER_TIMESIGNATURE != 0 {
             writer.write_time_signature(bar.signature);
@@ -435,6 +455,9 @@ pub fn write_tg(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
         }
         if flags & MEASURE_HEADER_REPEAT_CLOSE != 0 {
             writer.write_i16(bar.repeat_close.min(i16::MAX as u16) as i16);
+        }
+        if flags & MEASURE_HEADER_REPEAT_ALTERNATIVE != 0 {
+            writer.write_u8(1 << (bar.ending - 1));
         }
         last_signature = Some(bar.signature);
         last_tempo = Some(tempo);

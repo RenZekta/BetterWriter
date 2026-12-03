@@ -1195,8 +1195,8 @@ right-click submenus and the move / stretch drag previews.
       shadow timeline and the song length follow playback order, and the
       playback line in the score jumps back on every pass
       (`score_tick_at_playback`).
-- [ ] Missing: alternate endings, Simile marks and a repeat count shown in
-      the timeline copies.
+- [x] Alternate endings (27.11.2026, see below).
+- [ ] Missing: Simile marks and a repeat count shown in the timeline copies.
 
 ### 14. Selected rows and toggles are softer, the rest stays see-through
 - [x] Selected rows and toggled buttons (the track list, the Notation and
@@ -1227,7 +1227,7 @@ right-click submenus and the move / stretch drag previews.
       headings (`track_column_widths`).
 - [x] Fret numbers in the fretboard markers use the proportional font, so a
       0 no longer shows the monospace face's dotted zero as a dark mark
-      inside the circle.
+      inside the circle (done everywhere since 27.11.2026).
 
 ### 17. Repeat buttons, FX Chain, plug-in hosting, scrolling (17.11.2026)
 - [x] **Repeat Open / Repeat Close** in the side palette and the Bar menu are
@@ -1240,11 +1240,12 @@ right-click submenus and the move / stretch drag previews.
       profile now optimises all dependencies (opt-level 3) and keeps the
       program's own code at 1, which is what held the UI below the refresh
       rate. Not measurable here (no monitor).
-- [x] **Loops in the Block Timeline**: clicking, Ctrl+clicking or dragging a
-      bar of a loop of more than one bar selects every bar of the loop
-      (`InstrumentTrack::loop_bars`: the smallest multi-bar repeat region that
-      holds the bar), and a drag moves the selected bars of a row as one block,
-      keeping their order and gaps.
+- [x] **Loops in the Block Timeline**: Ctrl+clicking a bar of a loop of more
+      than one bar selects every bar of the loop (a plain click or a drag
+      takes just that bar; `InstrumentTrack::loop_bars`: the smallest
+      multi-bar repeat region that holds the bar). Every play of a selected
+      bar, repeats included, is drawn selected, and a drag moves only the
+      selected bars of a row as one block, keeping their order and gaps.
 - [x] **One scroll speed**: the track table and the bar timeline are driven
       by a single wheel handler (`show_track_table`), so they cannot differ.
 - [x] **FX Chain** (was "Soundchain"). Every FX button, one per track and
@@ -2338,6 +2339,169 @@ right-click submenus and the move / stretch drag previews.
 
 ---
 
+## 27.11.2026 ✅ Implemented / Fixed this pass
+
+### 1. Score and timeline fixes
+- [x] Tuplet brackets sit 14 px above the first string, clear of the first
+      string's bricks and the cursor (`TUPLET_BRACKET_GAP`).
+- [x] Bends and tremolo bar dives get room of their own: a row with curves
+      grows between its notation and its tab by what its tallest bend and
+      deepest dive need (`PitchBand`, `PageGeometry::bands`), so the curves
+      no longer cross the notes. A bend's line moves above a bracket in the
+      same row. Painting, clicks, area selection and scrolling all read the
+      per-row heights through `PageGeometry`. In the stacked multi-track view
+      each track grows in the rows where it has curves and the row grows by
+      the sum, so a track's block starts where the blocks above it end.
+- [x] The cut cursor follows the note length being entered: it is cut again
+      at the new length and the notes written into it take that length. It
+      is hidden while the length does not fit the bar or leaves parts too
+      short, and comes back when it fits. Moving the cursor off the cut (or
+      to another track) drops the cut for good; clicking back finds a plain
+      cursor.
+- [x] Block Timeline: a plain click on a loop block selects that bar;
+      Ctrl+click selects (or deselects) the whole loop. Every play of a
+      selected bar, original and repeats, is drawn selected, and a drag moves
+      only the selected bars (an unselected bar grabbed is selected alone).
+- [x] Every number uses the proportional font (plain zero): the numbers under
+      the fretboard, brick numbers, the Block Timeline, signatures, repeat
+      counts and the automation grid. The monospace face is no longer used.
+
+### 2. Stacked loops, brick repeat signs, loop tiers, alternate endings
+- [x] **Stacked loops**: a bar can open up to 4 loops and close up to 4
+      (`BarMark::open_count` / `closes`, stored beside the old fields with
+      serde defaults, so older .bwx files load unchanged). Closes pair with
+      the latest open still waiting, so a loop can sit inside another even
+      from the same bar; `played_bars` replays inner loops in full on every
+      pass of the outer one. `InstrumentTrack::loop_regions`,
+      `loops_containing` (tiers, innermost first, loops over the same bars
+      count once) and `loop_children` describe the nesting.
+- [x] **Open repeat button**: a click adds or removes the bar's only loop;
+      with several stacked on the bar, a click opens a menu (Add repeat /
+      Delete repeat), and so does a right-click on a bar that already has
+      one. `[` adds, or takes one off. A bar with several opens writes
+      "N loops" over its signs, stacked signs sit side by side, and stacked
+      closes each write their own "xN". The close picker lists every close
+      of the bar with its own count and can add another.
+- [x] **Brick view repeat signs**: bricks run right up to the barline, so
+      the usual sign (thick line, thin line, dots) would sit on them. Brick
+      view draws a square bracket instead: the barline with a hook at the top
+      and bottom of the row reaching 7 px into the bar (`[` to open, `]` to
+      close), enclosing the bricks (4 px past the first and last brick, and
+      16 px above the staff when it is shown, for ledger lines) so no brick
+      or notehead is cut and the time axis stays proportional. The brackets are drawn over the notes in their own theme
+      color, "Repeat brackets" in the theme editor (Accent 1 by default), a
+      little thicker than the barline (1.75 px). Stacked loops are brackets that
+      stand 4 px taller per level at each end; the "N loops" and "xN" labels
+      start clear of the hook and sit above it; an ending's bracket moves up
+      with them. Tab-numbers view keeps the usual signs.
+- [x] **Loop tiers in the Block Timeline**: Ctrl+Shift+click picks the loop
+      around the one at the clicked bar (or around the picked one), staying
+      on the outermost; with Alt it steps into the picked loop, and repeated
+      steps visit the loops side by side on that level once, then go down to
+      the loops inside them, level by level. Only when nothing is deeper does
+      the last level start over. With a loop picked, Ctrl+Shift+Up / Down do
+      the same without the mouse (`loop_tier_pick`, `loops_at_depth`).
+- [x] **Alternate endings**: `BarMark::ending` numbers the bars of an
+      ending. The first ending is the tail of the loop from the cursor's bar
+      to its close; endings 2 and up follow the loop. A bar of ending n is
+      played only on the loop's n-th play, and the end of a later ending
+      jumps back like a close sign. The palette button adds an ending: in a
+      loop with none, bars from the cursor to the close become ending 1 and
+      a bar for ending 2 is added after the loop; in an ending bar it adds
+      ending n+1 after the last one (and raises the loop's play count to
+      match). In a loop that already has endings, or on a right-click, it
+      opens a menu: add ending n+1; delete the endings and keep their bars;
+      delete the endings with their bars (shown only when later endings
+      exist; the first ending's bars stay in the loop); delete the ending the
+      cursor is in (a later ending goes with its bars, the ones after it move
+      up a number). The score draws a bracket and number over each ending.
+      The Bar context menu has the same actions.
+- [x] Files: alternate endings are written and read by TuxGuitar (.tg, the
+      repeat-alternative bit mask of the measure header), Guitar Pro 7
+      (`AlternateEndings` in the master bar) and MuseScore (a volta spanner
+      over the ending's bars; not checked against MuseScore itself), and MIDI
+      plays them out. An ending played on several repeats at once (a mask or
+      list with more than one number) is read as its first number and
+      reported. Stacked loops are unrolled for these formats (see below),
+      and the status line says so on save and export (`stacked_repeat_note`).
+- [x] **Loops a score format cannot hold are unrolled for export**: the score
+      formats cannot hold loops that share a bar (several opens or closes on
+      one), nor tracks that repeat differently (they have one grid of bars
+      for all tracks). TuxGuitar, Guitar Pro and MuseScore export write the
+      loops out bar by bar in playing order: for loops sharing a bar only
+      those loops, everything else (other loops, endings) kept as it is; for
+      tracks that repeat differently every track in its own playing order,
+      the shorter ones padded with empty bars. Tempo, volume and pan
+      automation, texts, tuplets and the tremolo bar follow the copies (the
+      tempo curve follows the first track). Tracks that also differ in time
+      signature from bar to bar cannot share a grid after that and the export
+      says so; tracks that differ in per-track tempo still block it
+      (`BwxProject::unrolled_for_export`, `core/reorder.rs`). This no longer
+      disables the export: the File menu shows a notice under Export, and the
+      status line says the loops were unrolled on save and export
+      (`CompatibilityReport::notice`, `stacked_repeat_note`).
+- [x] **Rolling repeated bars into loops on import**: File > "Roll repeated
+      bars into loops on import" (saved in `betterwriter_settings.txt` next
+      to the executable, off by default). When a file from another format is
+      opened, stretches of bars that repeat exactly become loops, nested
+      where a repeated stretch itself repeats a bar, and the bars that were
+      spelled out are removed. Two bars count as the same only if nothing
+      tells them apart on any track: notes with every effect and tie, texts,
+      tuplets, the tremolo bar, the time signature, and the tempo, volume
+      and pan automation in force and inside the bar. A tempo mark that
+      opens the song at tick 0 does not set bar 0 apart. Bars that already
+      carry a repeat sign or an ending stay put (and so does everything
+      before the last close of a file whose loops have no open sign); a
+      stretch with a note that sounds on past its end, or a tie into its
+      first bar, is not looped, since going back would cut that note; empty
+      bars are never looped; a loop is at most 999 passes (`core/
+      compaction.rs`). The status line reports how many bars were rolled up.
+- [x] **.bwx is compressed**: the MessagePack project is zstd-compressed
+      (level 19) on save. Older uncompressed files still open (a zstd frame
+      starts with a magic number MessagePack never does). New dependency:
+      `zstd` (already in `Cargo.lock` through `zip`).
+
+- [x] **Palm mute mark and line raised in every mode**: they sit 16 px above
+      the first string (they were on the brick tops and the first fret
+      number), above a row's tuplet brackets, and above the repeat brackets in
+      brick view without notation. In rows with a palm mute, the tempo marks,
+      the repeat counts and ending brackets go up above it when the staff is
+      hidden, and bends rise above it. Checked by running the app headless
+      (Xvfb, xdotool) in brick and tab view, with and without notation.
+- [x] **Tab view notes start clear of the barline**: the room after a barline
+      is 10 px (it was 4), plus the width of an open repeat sign (16 px, 9
+      more per stacked loop) and the time signature's, so the first notes no
+      longer touch the signs (`bar_lead`).
+- [x] **Close Repeat dialog**: a right-click on a close sign, or on its "xN"
+      count, opens a dialog like TuxGuitar's (Number of repetitions, OK, Clean,
+      Cancel) for that loop only, so its count changes without adding a loop;
+      with loops stacked on a bar each close has its own. The score's context
+      menu does not open on those clicks. In brick view only the hairline on
+      the barline counts as the sign, so a brick's end is still a brick.
+- [x] **The playback line no longer teleports between bars in tab view**:
+      with the wider room after a barline, the line used to stop at the
+      barline and jump to the next bar's first beat. It now runs on from the
+      last beat of a bar to the first beat of the next (`StaffSystem::
+      playhead_x`), also across an empty bar; the last bar of a row still
+      ends at its barline. Only the line moves this way: note ends, the
+      palm mute line and brackets still stop at the barline.
+- [x] The program opens a file named on the command line
+      (`betterwriter song.bwx`), the way "Open with" starts it.
+- [x] **The cursor is brought back into view after a layout change**:
+      switching between brick and tab view, turning the notation staff on or
+      off, and entering or leaving the stacked multi-track view scroll the
+      cursor's row onto the page, like playback does, instead of leaving the
+      old scroll offset under the rearranged rows (`last_layout_state`).
+
+### 3. Build and tests
+- [x] `cargo test`: 579 passed, 3 ignored (new: stacked and ending playback, ending
+      edits, loop tiers, .bwx round trip and older-file loading, row bands,
+      taller rows, stacked rows). `cargo check --all-targets`: only the
+      warnings that were already there. `Cargo.toml` and `Cargo.lock` did not
+      change. The changes were not tried in a running app.
+
+---
+
 ## 🚧 Not yet done / future work
 
 ### Current issues:
@@ -2384,7 +2548,7 @@ right-click submenus and the move / stretch drag previews.
     - [ ] Double Barline
     - [ ] Anacrusis (Pickup Bar)
     - [x] Repeat Open (`[`)
-    - [ ] Alternate Endings...
+    - [x] Alternate Endings (submenu)
     - [x] Repeat Close... (`]`)
     - [ ] Directions... (`D`)
     - [ ] Simile Marks

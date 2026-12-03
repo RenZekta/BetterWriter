@@ -35,6 +35,8 @@ pub struct GridBar {
     pub repeat_open: bool,
     /// Extra plays of the region this bar closes; 0 when it closes none.
     pub repeat_close: u16,
+    /// The alternate ending the bar belongs to, 0 for none.
+    pub ending: u8,
 }
 
 /// One change of the shared tempo curve.
@@ -176,6 +178,7 @@ fn shared_grid(track: &InstrumentTrack, horizon: Tick) -> Vec<GridBar> {
             signature: track.signature_at(start),
             repeat_open: mark.repeat_open,
             repeat_close: mark.repeat_close,
+            ending: mark.ending,
         });
         cursor = end;
     }

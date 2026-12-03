@@ -40,6 +40,78 @@ pub(super) struct TimelineBar {
     pub repeated: bool,
 }
 
+/// The loop (bars, and the loop it was stepped into from with the depth) a tier step from
+/// `bar` picks, given the loop picked so far; `None` when the bar is in no
+/// loop.
+fn loop_tier_pick(
+    track: &InstrumentTrack,
+    bar: usize,
+    step: LoopStep,
+    current: Option<LoopPick>,
+) -> Option<((usize, usize), Option<((usize, usize), usize)>)> {
+    let tiers = track.loops_containing(bar);
+    let last = tiers.len().checked_sub(1)?;
+    Some(match (step, current) {
+        (LoopStep::Outer, current) => {
+            let at = current.and_then(|pick| tiers.iter().position(|tier| *tier == pick.extent));
+            (tiers[at.map_or(1, |at| at + 1).min(last)], None)
+        }
+        (LoopStep::Inner, None) => (tiers[0], None),
+        (LoopStep::Inner, Some(pick)) => match pick.parent {
+            // Already stepping through the loops inside `root`: finish the
+            // level once, then go down a level; wrap round only when there
+            // is nothing deeper.
+            Some((root, depth)) => {
+                let level = loops_at_depth(track, root, depth);
+                let at = level.iter().position(|extent| *extent == pick.extent).unwrap_or(0);
+                if let Some(next) = level.get(at + 1) {
+                    (*next, Some((root, depth)))
+                } else if let Some(deeper) = loops_at_depth(track, root, depth + 1).first() {
+                    (*deeper, Some((root, depth + 1)))
+                } else {
+                    (level.first().copied().unwrap_or(pick.extent), Some((root, depth)))
+                }
+            }
+            None => {
+                let children = track.loop_children(pick.extent);
+                let inside = children
+                    .iter()
+                    .find(|child| (child.0..=child.1).contains(&bar))
+                    .or(children.first());
+                inside.map_or((pick.extent, None), |child| (*child, Some((pick.extent, 1))))
+            }
+        },
+    })
+}
+
+/// The loops `depth` levels inside the loop over `root`, by position: its
+/// children at depth 1, theirs at depth 2, and so on.
+fn loops_at_depth(track: &InstrumentTrack, root: (usize, usize), depth: usize) -> Vec<(usize, usize)> {
+    let mut level = vec![root];
+    for _ in 0..depth {
+        level = level.iter().flat_map(|extent| track.loop_children(*extent)).collect();
+        level.sort_unstable();
+        level.dedup();
+    }
+    level
+}
+
+/// A loop picked in the timeline by tier: its bars, and the loop it was
+/// stepped into from, so repeated steps inwards can visit its siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoopPick {
+    track_id: u64,
+    extent: (usize, usize),
+    /// The loop being stepped into and how many levels down the pick is.
+    parent: Option<((usize, usize), usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoopStep {
+    Outer,
+    Inner,
+}
+
 pub(super) struct TimelineRow {
     pub track_id: u64,
     pub name: String,
@@ -642,7 +714,7 @@ impl BetterWriterApp {
                                 Pos2::new((left + right) * 0.5, rect.center().y),
                                 Align2::CENTER_CENTER,
                                 entry.offset_label(),
-                                FontId::monospace(11.0),
+                                FontId::proportional(11.0),
                                 self.theme.highlight_color,
                             );
                         }
@@ -760,8 +832,7 @@ impl BetterWriterApp {
                 if !modifiers.command {
                     self.timeline_selection.clear();
                 }
-                let group = self.loop_group(grabbed);
-                self.timeline_selection.extend(group);
+                self.timeline_selection.insert(grabbed);
                 self.timeline_anchor = Some(grabbed);
             }
             self.timeline_drag = Some(TimelineDrag {
@@ -803,8 +874,13 @@ impl BetterWriterApp {
         };
         let track_id = rows[row_index].track_id;
         let target = BarRef { track_id, bar };
-        let group = self.loop_group(target);
+        if modifiers.command && modifiers.shift {
+            let step = if modifiers.alt { LoopStep::Inner } else { LoopStep::Outer };
+            self.step_loop_tier(target, step);
+            return;
+        }
         if modifiers.command {
+            let group = self.loop_group(target);
             if self.timeline_selection.contains(&target) {
                 for bar in &group {
                     self.timeline_selection.remove(bar);
@@ -821,15 +897,66 @@ impl BetterWriterApp {
             self.timeline_selection = range_between(rows, anchor, target).into_iter().collect();
             return;
         }
-        self.timeline_selection = group.into_iter().collect();
+        self.timeline_selection = std::iter::once(target).collect();
         self.timeline_anchor = Some(target);
         if let Some(block) = rows[row_index].original(bar) {
             self.select_bar(track_id, block.score_start);
         }
     }
 
-    /// A bar and the rest of its repeated region: selecting one bar of a
-    /// loop of several bars takes them all.
+    /// The bars of the loop over `extent` of a track.
+    fn loop_extent_bars(track_id: u64, extent: (usize, usize)) -> BTreeSet<BarRef> {
+        (extent.0..=extent.1).map(|bar| BarRef { track_id, bar }).collect()
+    }
+
+    /// The loop last picked by tier, if the selection is still just its bars.
+    pub(super) fn picked_loop(&self) -> Option<LoopPick> {
+        self.timeline_loop
+            .filter(|pick| self.timeline_selection == Self::loop_extent_bars(pick.track_id, pick.extent))
+    }
+
+    fn pick_loop(&mut self, pick: LoopPick) {
+        self.timeline_selection = Self::loop_extent_bars(pick.track_id, pick.extent);
+        self.timeline_anchor = self.timeline_selection.first().copied();
+        self.timeline_loop = Some(pick);
+        if let Some(track) = self.project.track(pick.track_id)
+            && let Some(span) = track.bar_spans().get(pick.extent.0)
+        {
+            let start = span.start;
+            self.select_bar(pick.track_id, start);
+        }
+    }
+
+    /// Ctrl+Shift+Up/Down: moves the picked loop a tier.
+    pub(super) fn step_picked_loop(&mut self, step: LoopStep) {
+        if let Some(pick) = self.picked_loop() {
+            self.step_loop_tier(BarRef { track_id: pick.track_id, bar: pick.extent.0 }, step);
+        }
+    }
+
+    /// Picks a loop around `anchor` by tier. `Outer` takes the loop around
+    /// the picked one (or around the innermost loop at the bar when none is
+    /// picked), staying on the outermost one when there is no more.
+    /// `Inner` takes a loop inside the picked one; when it was itself reached
+    /// that way and has siblings, each step visits the next sibling. With no
+    /// loop picked it takes the innermost loop at the bar.
+    pub(super) fn step_loop_tier(&mut self, anchor: BarRef, step: LoopStep) {
+        let Some(track) = self.project.track(anchor.track_id) else {
+            return;
+        };
+        let current = self.picked_loop().filter(|pick| pick.track_id == anchor.track_id);
+        let Some((extent, parent)) = loop_tier_pick(track, anchor.bar, step, current) else {
+            self.timeline_selection = std::iter::once(anchor).collect();
+            self.timeline_anchor = Some(anchor);
+            self.status = "That bar is not in a loop.".to_owned();
+            return;
+        };
+        self.pick_loop(LoopPick { track_id: anchor.track_id, extent, parent });
+    }
+
+    /// A bar and the rest of its repeated region, which Ctrl+click takes
+    /// together. Every play of a selected bar, the copies too, is drawn
+    /// selected, and a drag moves only the selected bars themselves.
     fn loop_group(&self, bar: BarRef) -> Vec<BarRef> {
         self.project.track(bar.track_id).map_or_else(
             || vec![bar],
@@ -935,7 +1062,7 @@ impl BetterWriterApp {
             block_rect.left_center() + Vec2::new(4.0, 0.0),
             Align2::LEFT_CENTER,
             (block.bar + 1).to_string(),
-            FontId::monospace(9.0),
+            FontId::proportional(9.0),
             self.theme.muted_foreground,
         );
         let previous = row
@@ -950,7 +1077,7 @@ impl BetterWriterApp {
                 block_rect.right_center() - Vec2::new(4.0, 0.0),
                 Align2::RIGHT_CENTER,
                 format!("{}/{}", block.signature.numerator, block.signature.denominator),
-                FontId::monospace(9.0),
+                FontId::proportional(9.0),
                 self.theme.notation_foreground,
             );
         }
@@ -1265,5 +1392,94 @@ mod tests {
             .collect();
         assert_eq!(occupied_bars(track, &spans), expected);
         assert!(expected.iter().filter(|held| **held).count() >= 7);
+    }
+
+    fn nested_loops() -> InstrumentTrack {
+        // Outer loop over bars 0..=5 holding two inner loops, bars 1..=2 and 3..=4.
+        let mut project = crate::core::BwxProject::demo();
+        project.tracks.truncate(1);
+        let mut track = project.tracks.remove(0);
+        track.notes.clear();
+        track.bar_marks.clear();
+        track.bar_count = 7;
+        let bar = |n: Tick| n * crate::core::TICKS_PER_QUARTER * 4;
+        for open in [0, 1, 3] {
+            track.set_repeat_open(bar(open), true);
+        }
+        for close in [2, 4, 5] {
+            track.set_repeat_close(bar(close), 1);
+        }
+        track
+    }
+
+    fn pick(extent: (usize, usize), parent: Option<((usize, usize), usize)>) -> LoopPick {
+        LoopPick { track_id: 0, extent, parent }
+    }
+
+    #[test]
+    fn outward_steps_climb_the_tiers_and_stop_at_the_outermost() {
+        let track = nested_loops();
+        // Nothing picked yet: the loop outside the innermost one.
+        assert_eq!(loop_tier_pick(&track, 1, LoopStep::Outer, None), Some(((0, 5), None)));
+        let inner = Some(pick((1, 2), None));
+        assert_eq!(loop_tier_pick(&track, 1, LoopStep::Outer, inner), Some(((0, 5), None)));
+        let outer = Some(pick((0, 5), None));
+        assert_eq!(loop_tier_pick(&track, 1, LoopStep::Outer, outer), Some(((0, 5), None)));
+    }
+
+    #[test]
+    fn a_bar_with_one_loop_falls_back_to_that_loop() {
+        let track = nested_loops();
+        assert_eq!(loop_tier_pick(&track, 5, LoopStep::Outer, None), Some(((0, 5), None)));
+        assert_eq!(loop_tier_pick(&track, 6, LoopStep::Outer, None), None);
+    }
+
+    #[test]
+    fn inward_steps_enter_a_loop_and_then_visit_its_siblings() {
+        let track = nested_loops();
+        let outer = Some(pick((0, 5), None));
+        // Into the child at the clicked bar, else the first one.
+        assert_eq!(loop_tier_pick(&track, 4, LoopStep::Inner, outer), Some(((3, 4), Some(((0, 5), 1)))));
+        assert_eq!(loop_tier_pick(&track, 0, LoopStep::Inner, outer), Some(((1, 2), Some(((0, 5), 1)))));
+        // Each further step goes to the next sibling and wraps around.
+        let first = Some(pick((1, 2), Some(((0, 5), 1))));
+        assert_eq!(loop_tier_pick(&track, 1, LoopStep::Inner, first), Some(((3, 4), Some(((0, 5), 1)))));
+        let second = Some(pick((3, 4), Some(((0, 5), 1))));
+        assert_eq!(loop_tier_pick(&track, 3, LoopStep::Inner, second), Some(((1, 2), Some(((0, 5), 1)))));
+        // With no loop picked, the innermost one at the bar.
+        assert_eq!(loop_tier_pick(&track, 1, LoopStep::Inner, None), Some(((1, 2), None)));
+    }
+
+    #[test]
+    fn a_loop_without_inner_loops_stays_picked() {
+        let track = nested_loops();
+        let leaf = Some(pick((1, 2), None));
+        assert_eq!(loop_tier_pick(&track, 1, LoopStep::Inner, leaf), Some(((1, 2), None)));
+    }
+
+    #[test]
+    fn inward_steps_finish_a_level_once_before_going_deeper() {
+        // Outer loop 0..=8 holding 1..=4 (which holds 2..=3) and 5..=6.
+        let mut track = nested_loops();
+        track.bar_marks.clear();
+        track.bar_count = 9;
+        let bar = |n: Tick| n * crate::core::TICKS_PER_QUARTER * 4;
+        for open in [0, 1, 2, 5] {
+            track.set_repeat_open(bar(open), true);
+        }
+        for close in [3, 4, 6, 8] {
+            track.set_repeat_close(bar(close), 1);
+        }
+        let step = |current: Option<LoopPick>| loop_tier_pick(&track, 0, LoopStep::Inner, current).unwrap();
+        let from = |(extent, parent): ((usize, usize), Option<((usize, usize), usize)>)| Some(pick(extent, parent));
+        let first = step(Some(pick((0, 8), None)));
+        assert_eq!(first, ((1, 4), Some(((0, 8), 1))));
+        let second = step(from(first));
+        assert_eq!(second, ((5, 6), Some(((0, 8), 1))));
+        // The level is done once: now the level below it.
+        let deeper = step(from(second));
+        assert_eq!(deeper, ((2, 3), Some(((0, 8), 2))));
+        // Nothing deeper is left, so the last level starts over.
+        assert_eq!(step(from(deeper)), ((2, 3), Some(((0, 8), 2))));
     }
 }

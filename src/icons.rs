@@ -14,6 +14,7 @@ pub enum PaletteIcon {
     TripletFeel,
     RepeatOpen,
     RepeatClose,
+    AlternateEnding,
     AddBarAfter,
     InsertBarBefore,
     DeleteBar,
@@ -81,6 +82,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: PaletteIcon, color: Color32) {
         }
         PaletteIcon::RepeatOpen => ink.repeat_sign(true),
         PaletteIcon::RepeatClose => ink.repeat_sign(false),
+        PaletteIcon::AlternateEnding => {
+            ink.line(&[(-9.0, 6.0), (-9.0, -6.0), (9.0, -6.0)]);
+            ink.text(-3.5, 1.0, "1.", 11.0, true);
+        }
         PaletteIcon::AddBarAfter => {
             ink.bar_outline();
             ink.plus(7.5, 7.0, 3.0);

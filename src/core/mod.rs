@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod automation;
 pub mod bars;
+pub mod compaction;
 pub mod clipboard;
 pub mod edit;
 pub mod ghost;
@@ -9,6 +10,7 @@ pub mod keyboard_entry;
 pub mod length;
 pub mod pitch;
 pub mod project;
+pub mod reorder;
 pub mod shadow;
 pub mod smf;
 pub mod sounds;

@@ -199,11 +199,25 @@ fn import_gpif(text: &str) -> Result<Import, FormatError> {
             signature: signature_of(master.text_of("Time").unwrap_or("4/4")),
             repeat_open: repeat_flag("start"),
             repeat_close: if repeat_flag("end") { plays.saturating_sub(1).max(1) } else { 0 },
+            ending: {
+                // The plays of the repeat the bar is played on.
+                let mut plays: Vec<u8> = master
+                    .text_of("AlternateEndings")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter_map(|number| number.parse().ok())
+                    .filter(|number| *number > 0)
+                    .collect();
+                plays.sort_unstable();
+                if plays.len() > 1 {
+                    song.report.skip("alternate endings played on several repeats (kept for the first only)");
+                }
+                plays.first().copied().unwrap_or(0)
+            },
         });
         for (name, what) in [
             ("Section", "section markers"),
             ("Directions", "jump and coda marks"),
-            ("AlternateEndings", "alternate endings"),
             ("Fermatas", "fermatas"),
         ] {
             if master.child(name).is_some() {

@@ -58,6 +58,8 @@ pub struct ImportedBar {
     pub repeat_open: bool,
     /// Extra plays of the region the bar closes; 0 when it closes none.
     pub repeat_close: u16,
+    /// The alternate ending the bar belongs to, 0 for none.
+    pub ending: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +169,7 @@ impl ImportedSong {
                 signature: TimeSignature::new(4, 4),
                 repeat_open: false,
                 repeat_close: 0,
+                ending: 0,
             });
         }
         let starts = bar_starts(&self.bars);
@@ -230,6 +233,9 @@ impl ImportedSong {
                 }
                 if bar.repeat_close > 0 {
                     track.set_repeat_close(start, bar.repeat_close);
+                }
+                if bar.ending > 0 {
+                    track.set_ending(start, bar.ending);
                 }
             }
             for note in &imported.notes {
@@ -467,6 +473,7 @@ mod tests {
             signature: TimeSignature::new(n, 4),
             repeat_open,
             repeat_close,
+            ending: 0,
         };
         let mut song = ImportedSong {
             bars: vec![bar(4, false, 0), bar(3, true, 0), bar(3, false, 2)],

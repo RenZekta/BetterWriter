@@ -14,22 +14,59 @@ use super::project::{
 /// any real score and still cheap to unroll.
 pub const MAX_REPEAT_COUNT: u16 = 998;
 
-/// For each bar that closes a repeat, the bar its region starts at: the
-/// matching open sign, else the bar after the previous close, else the first.
-fn repeat_region_starts(marks: &[BarMark]) -> Vec<Option<usize>> {
-    let mut region_start: Vec<Option<usize>> = vec![None; marks.len()];
+/// One loop: the bars `start..=close` played `plays` extra times. Several
+/// loops can close on one bar; `slot` is the loop's place in that bar's list
+/// of closes, inner loops first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopRegion {
+    pub start: usize,
+    pub close: usize,
+    pub plays: u16,
+    pub slot: usize,
+}
+
+/// The loops of a track in the order their closes appear. A close pairs with
+/// the latest open still waiting, else the bar after the previous close, else
+/// the first bar; stacked closes on one bar all pair with what is open there.
+fn repeat_regions(marks: &[BarMark]) -> Vec<LoopRegion> {
+    let mut regions = Vec::new();
     let mut open_stack: Vec<usize> = Vec::new();
     let mut previous_close_end = 0;
     for (index, mark) in marks.iter().enumerate() {
-        if mark.repeat_open {
+        for _ in 0..mark.open_count() {
             open_stack.push(index);
         }
+        for (slot, plays) in mark.closes().into_iter().enumerate() {
+            let start = open_stack.pop().unwrap_or(previous_close_end);
+            regions.push(LoopRegion { start, close: index, plays: plays.min(MAX_REPEAT_COUNT), slot });
+        }
         if mark.repeat_close > 0 {
-            region_start[index] = Some(open_stack.pop().unwrap_or(previous_close_end));
             previous_close_end = index + 1;
         }
     }
-    region_start
+    regions
+}
+
+/// The bars of one loop's alternate endings. The first ending is the tail of
+/// the loop itself, later endings follow the loop bar after bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndingLayout {
+    pub region: LoopRegion,
+    /// Bars of the first ending, inside the loop.
+    pub first: Option<std::ops::Range<usize>>,
+    /// Endings 2 and up: their number and bars, in order after the loop.
+    pub later: Vec<(u8, std::ops::Range<usize>)>,
+}
+
+impl EndingLayout {
+    pub fn has_endings(&self) -> bool {
+        self.first.is_some() || !self.later.is_empty()
+    }
+
+    /// The number the next ending added would get.
+    pub fn next_number(&self) -> u8 {
+        self.later.last().map_or(2, |(number, _)| number + 1)
+    }
 }
 
 /// Guards the unrolled bar list against pathological nesting.
@@ -98,15 +135,40 @@ impl InstrumentTrack {
     }
 
     pub fn set_repeat_open(&mut self, bar_start: Tick, open: bool) {
-        self.edit_bar_mark(bar_start, |mark| mark.repeat_open = open);
+        self.edit_bar_mark(bar_start, |mark| mark.set_open_count(u8::from(open)));
     }
 
-    /// Sets how many extra times the region ending at this bar is played;
-    /// 0 removes the close sign.
+    /// How many loops open at the bar.
+    pub fn set_open_count(&mut self, bar_start: Tick, count: u8) {
+        self.edit_bar_mark(bar_start, |mark| mark.set_open_count(count));
+    }
+
+    /// Sets how many extra times the innermost region ending at this bar is
+    /// played; 0 removes that close sign.
     pub fn set_repeat_close(&mut self, bar_start: Tick, repeats: u16) {
         self.edit_bar_mark(bar_start, |mark| {
-            mark.repeat_close = repeats.min(MAX_REPEAT_COUNT);
+            let mut closes = mark.closes();
+            if closes.is_empty() {
+                closes.push(repeats.min(MAX_REPEAT_COUNT));
+            } else {
+                closes[0] = repeats.min(MAX_REPEAT_COUNT);
+            }
+            mark.set_closes(&closes);
         });
+    }
+
+    /// Replaces every close sign of the bar: extra plays of each loop, inner
+    /// loop first.
+    pub fn set_closes(&mut self, bar_start: Tick, closes: &[u16]) {
+        self.edit_bar_mark(bar_start, |mark| {
+            let capped: Vec<u16> = closes.iter().map(|plays| (*plays).min(MAX_REPEAT_COUNT)).collect();
+            mark.set_closes(&capped);
+        });
+    }
+
+    /// Makes the bar part of alternate ending `number`, or of none (0).
+    pub fn set_ending(&mut self, bar_start: Tick, number: u8) {
+        self.edit_bar_mark(bar_start, |mark| mark.ending = number);
     }
 
     /// Moves every mark at or after `from` by `delta` ticks, the way bar
@@ -123,49 +185,151 @@ impl InstrumentTrack {
         self.bar_marks.iter().any(|mark| mark.repeat_close > 0)
     }
 
+    fn marks_by_bar(&self) -> Vec<BarMark> {
+        self.bar_spans().iter().map(|span| self.bar_mark_at(span.start)).collect()
+    }
+
+    /// Every loop of the track, in the order their closes appear.
+    pub fn loop_regions(&self) -> Vec<LoopRegion> {
+        repeat_regions(&self.marks_by_bar())
+    }
+
+    /// The bar ranges of the loops that contain `bar`, innermost first. Loops
+    /// over the same bars count once.
+    pub fn loops_containing(&self, bar: usize) -> Vec<(usize, usize)> {
+        let mut extents: Vec<(usize, usize)> = self
+            .loop_regions()
+            .into_iter()
+            .filter(|region| (region.start..=region.close).contains(&bar))
+            .map(|region| (region.start, region.close))
+            .collect();
+        extents.sort_by_key(|&(start, close)| (close - start, start));
+        extents.dedup();
+        extents
+    }
+
+    /// The loops directly inside the loop over `extent`, by position: those
+    /// within its bars that no other loop within them contains.
+    pub fn loop_children(&self, extent: (usize, usize)) -> Vec<(usize, usize)> {
+        let mut inside: Vec<(usize, usize)> = self
+            .loop_regions()
+            .into_iter()
+            .map(|region| (region.start, region.close))
+            .filter(|&(start, close)| start >= extent.0 && close <= extent.1 && (start, close) != extent)
+            .collect();
+        inside.sort_by_key(|&(start, close)| (start, std::cmp::Reverse(close)));
+        inside.dedup();
+        let all = inside.clone();
+        inside.retain(|&(start, close)| {
+            !all.iter().any(|&other| other != (start, close) && other.0 <= start && close <= other.1)
+        });
+        inside
+    }
+
     /// The bars of the smallest repeated region of more than one bar that
     /// contains `bar`, or just `bar` when it is in none.
     pub fn loop_bars(&self, bar: usize) -> Vec<usize> {
-        let marks: Vec<BarMark> = self
-            .bar_spans()
-            .iter()
-            .map(|span| self.bar_mark_at(span.start))
-            .collect();
-        repeat_region_starts(&marks)
+        self.loops_containing(bar)
             .into_iter()
-            .enumerate()
-            .filter_map(|(close, start)| Some((start?, close)))
-            .filter(|&(start, close)| start < close && (start..=close).contains(&bar))
-            .min_by_key(|&(start, close)| close - start)
+            .find(|&(start, close)| start < close)
             .map_or_else(|| vec![bar], |(start, close)| (start..=close).collect())
+    }
+
+    /// The loop `bar` belongs to and its alternate endings: the smallest loop
+    /// around the bar, or the loop that a later ending follows.
+    pub fn ending_layout(&self, bar: usize) -> Option<EndingLayout> {
+        let marks = self.marks_by_bar();
+        let regions = repeat_regions(&marks);
+        let region = if marks.get(bar)?.ending >= 2 {
+            let mut first = bar;
+            while first > 0 && marks[first - 1].ending >= 2 {
+                first -= 1;
+            }
+            let close = first.checked_sub(1)?;
+            *regions.iter().find(|region| region.close == close)?
+        } else {
+            *regions
+                .iter()
+                .filter(|region| (region.start..=region.close).contains(&bar))
+                .min_by_key(|region| region.close - region.start)?
+        };
+        let inside: Vec<usize> = (region.start..=region.close).filter(|&i| marks[i].ending == 1).collect();
+        let first = inside.first().zip(inside.last()).map(|(low, high)| *low..*high + 1);
+        let mut later = Vec::new();
+        let mut index = region.close + 1;
+        while index < marks.len() && marks[index].ending >= 2 {
+            let number = marks[index].ending;
+            let end = (index..marks.len()).find(|&i| marks[i].ending != number).unwrap_or(marks.len());
+            later.push((number, index..end));
+            index = end;
+        }
+        Some(EndingLayout { region, first, later })
     }
 
     /// Bars in the order they are played, with repeat signs unrolled. A
     /// close sign jumps back to the matching open sign (or to the bar after
-    /// the previous close, or the start), once per extra play.
+    /// the previous close, or the start), once per extra play. A bar of
+    /// alternate ending `n` is played only on the n-th play of its loop, and
+    /// the end of an ending after the loop jumps back like a close sign.
     pub fn played_bars(&self) -> Vec<PlayedBar> {
         let spans = self.bar_spans();
         let marks: Vec<BarMark> = spans
             .iter()
             .map(|span| self.bar_mark_at(span.start))
             .collect();
-        let region_start = repeat_region_starts(&marks);
+        let regions = repeat_regions(&marks);
+
+        // The loop an ending bar belongs to, and whether it ends its ending.
+        let mut owner: Vec<Option<usize>> = vec![None; marks.len()];
+        let mut ends_ending = vec![false; marks.len()];
+        for (index, mark) in marks.iter().enumerate() {
+            if mark.ending == 1 {
+                owner[index] = regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, region)| (region.start..=region.close).contains(&index))
+                    .min_by_key(|(_, region)| region.close - region.start)
+                    .map(|(id, _)| id);
+            } else if mark.ending >= 2 {
+                let mut first = index;
+                while first > 0 && marks[first - 1].ending >= 2 {
+                    first -= 1;
+                }
+                owner[index] = first
+                    .checked_sub(1)
+                    .and_then(|close| regions.iter().position(|region| region.close == close));
+                ends_ending[index] = marks.get(index + 1).is_none_or(|next| next.ending != mark.ending);
+            }
+        }
 
         let mut order: Vec<usize> = Vec::new();
-        let mut plays_done = vec![0u16; spans.len()];
+        let mut plays_done = vec![0u16; regions.len()];
         let mut index = 0;
         while index < spans.len() && order.len() < MAX_PLAYED_BARS {
+            let mark = marks[index];
+            let skipped = mark.ending > 0
+                && owner[index].is_some_and(|id| u16::from(mark.ending) != plays_done[id] + 1);
+            if skipped {
+                index += 1;
+                continue;
+            }
             order.push(index);
-            let extra = marks[index].repeat_close.min(MAX_REPEAT_COUNT);
-            if let Some(start) = region_start[index]
-                && plays_done[index] < extra
-            {
-                plays_done[index] += 1;
-                // Inner regions replay in full on every pass of this one.
-                for done in &mut plays_done[start..index] {
-                    *done = 0;
+            let mut jump = None;
+            if mark.ending >= 2 && ends_ending[index] {
+                jump = owner[index].filter(|&id| plays_done[id] < regions[id].plays);
+            }
+            if jump.is_none() {
+                jump = (0..regions.len()).find(|&id| regions[id].close == index && plays_done[id] < regions[id].plays);
+            }
+            if let Some(id) = jump {
+                plays_done[id] += 1;
+                // Loops inside this one replay in full on every pass of it.
+                for inner in 0..id {
+                    if regions[inner].start >= regions[id].start {
+                        plays_done[inner] = 0;
+                    }
                 }
-                index = start;
+                index = regions[id].start;
                 continue;
             }
             index += 1;
@@ -743,6 +907,116 @@ impl BwxProject {
     }
 }
 
+impl BwxProject {
+    /// Adds an alternate ending to the loop around `bar`, or the loop an
+    /// ending bar follows. The first one makes the bars from `bar` to the
+    /// loop's close the first ending and adds a bar for ending 2 after the
+    /// loop; later ones add a bar after the last ending. Returns the index of
+    /// the bar added.
+    pub fn add_alternate_ending(&mut self, track_id: u64, bar: usize) -> Option<usize> {
+        let track = self.track(track_id)?;
+        let layout = track.ending_layout(bar)?;
+        let spans = track.bar_spans();
+        let region = layout.region;
+        let number = layout.next_number();
+        let last_bar = layout.later.last().map_or(region.close, |(_, bars)| bars.end - 1);
+        let after_tick = spans.get(last_bar)?.start;
+        let first_from = (layout.first.is_none() && bar <= region.close).then_some(bar.max(region.start));
+        if !self.add_bar_after(track_id, after_tick) {
+            return None;
+        }
+        let track = self.track_mut(track_id)?;
+        let spans = track.bar_spans();
+        if let Some(from) = first_from {
+            for span in &spans[from..=region.close] {
+                track.set_ending(span.start, 1);
+            }
+        }
+        track.set_ending(spans.get(last_bar + 1)?.start, number);
+        // Every ending is played once, so the loop has to run that often.
+        let close_start = spans[region.close].start;
+        let mut closes = track.bar_mark_at(close_start).closes();
+        if let Some(plays) = closes.get_mut(region.slot) {
+            *plays = (*plays).max(u16::from(number) - 1);
+            track.set_closes(close_start, &closes);
+        }
+        Some(last_bar + 1)
+    }
+
+    /// Takes the alternate endings off the loop around `bar`. The bars of the
+    /// first ending stay in the loop; the bars of later endings stay as
+    /// ordinary bars, or with `remove_bars` are deleted.
+    pub fn clear_alternate_endings(&mut self, track_id: u64, bar: usize, remove_bars: bool) -> bool {
+        let Some(track) = self.track(track_id) else {
+            return false;
+        };
+        let Some(layout) = track.ending_layout(bar) else {
+            return false;
+        };
+        if !layout.has_endings() {
+            return false;
+        }
+        let spans = track.bar_spans();
+        let ending_bars: Vec<usize> = layout
+            .first
+            .iter()
+            .cloned()
+            .chain(layout.later.iter().map(|(_, bars)| bars.clone()))
+            .flatten()
+            .collect();
+        if let Some(track) = self.track_mut(track_id) {
+            for &index in &ending_bars {
+                track.set_ending(spans[index].start, 0);
+            }
+        }
+        if remove_bars {
+            for (_, bars) in layout.later.iter().rev() {
+                for index in bars.clone().rev() {
+                    self.delete_bar(track_id, spans[index].start);
+                }
+            }
+        }
+        true
+    }
+
+    /// Removes the ending that `bar` is in: the first ending goes back into
+    /// the loop; a later ending is deleted with its bars and the endings
+    /// after it move up a number.
+    pub fn delete_alternate_ending(&mut self, track_id: u64, bar: usize) -> bool {
+        let Some(track) = self.track(track_id) else {
+            return false;
+        };
+        let Some(layout) = track.ending_layout(bar) else {
+            return false;
+        };
+        let spans = track.bar_spans();
+        if layout.first.as_ref().is_some_and(|bars| bars.contains(&bar)) {
+            if let Some(track) = self.track_mut(track_id) {
+                for index in layout.first.clone().into_iter().flatten() {
+                    track.set_ending(spans[index].start, 0);
+                }
+            }
+            return true;
+        }
+        let Some(position) = layout.later.iter().position(|(_, bars)| bars.contains(&bar)) else {
+            return false;
+        };
+        let removed = layout.later[position].1.clone();
+        if let Some(track) = self.track_mut(track_id) {
+            for (_, bars) in &layout.later[position + 1..] {
+                for index in bars.clone() {
+                    let number = track.bar_mark_at(spans[index].start).ending;
+                    track.set_ending(spans[index].start, number - 1);
+                }
+            }
+        }
+        for index in removed.rev() {
+            self.delete_bar(track_id, spans[index].start);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +1227,145 @@ mod tests {
         track.set_repeat_close(BAR * 2, 1);
         let order: Vec<usize> = track.played_bars().iter().map(|p| p.bar).collect();
         assert_eq!(order, [0, 1, 1, 2, 0, 1, 1, 2]);
+    }
+
+    fn order_of(track: &InstrumentTrack) -> Vec<usize> {
+        track.played_bars().iter().map(|played| played.bar).collect()
+    }
+
+    #[test]
+    fn loops_stack_on_the_same_bars_and_replay_inside_out() {
+        let mut project = project_with_bars(3);
+        let track = &mut project.tracks[0];
+        track.set_open_count(0, 2);
+        track.set_closes(BAR, &[1, 1]);
+        assert_eq!(track.bar_mark_at(0).open_count(), 2);
+        assert_eq!(track.bar_mark_at(BAR).closes(), [1, 1]);
+        assert_eq!(order_of(track), [0, 1, 0, 1, 0, 1, 0, 1, 2]);
+    }
+
+    #[test]
+    fn a_stack_is_capped_and_closes_keep_their_order() {
+        let mut mark = BarMark::default();
+        mark.set_open_count(9);
+        assert_eq!(usize::from(mark.open_count()), crate::core::project::MAX_STACKED_REPEATS);
+        mark.set_closes(&[3, 0, 2, 5, 7, 9]);
+        assert_eq!(mark.closes(), [3, 2, 5, 7]);
+        mark.set_closes(&[]);
+        assert!(mark.closes().is_empty() && mark.repeat_close == 0);
+    }
+
+    #[test]
+    fn loops_are_found_by_tier_and_by_what_they_hold() {
+        let mut project = project_with_bars(6);
+        let track = &mut project.tracks[0];
+        for bar in [0, 1, 3] {
+            track.set_repeat_open(bar * BAR, true);
+        }
+        track.set_repeat_close(2 * BAR, 1);
+        track.set_repeat_close(4 * BAR, 1);
+        track.set_repeat_close(5 * BAR, 1);
+        assert_eq!(track.loops_containing(1), [(1, 2), (0, 5)]);
+        assert_eq!(track.loops_containing(5), [(0, 5)]);
+        assert!(track.loops_containing(6).is_empty());
+        assert_eq!(track.loop_children((0, 5)), [(1, 2), (3, 4)]);
+        assert!(track.loop_children((1, 2)).is_empty());
+    }
+
+    #[test]
+    fn loops_over_the_same_bars_count_as_one_tier() {
+        let mut project = project_with_bars(3);
+        let track = &mut project.tracks[0];
+        track.set_open_count(BAR, 2);
+        track.set_closes(BAR, &[1, 1]);
+        assert_eq!(track.loops_containing(1), [(1, 1)]);
+    }
+
+    #[test]
+    fn a_first_ending_skips_on_the_second_play_and_the_second_follows_the_loop() {
+        let mut project = project_with_bars(4);
+        let id = project.tracks[0].id;
+        project.tracks[0].set_repeat_open(0, true);
+        project.tracks[0].set_repeat_close(BAR * 2, 1);
+        assert_eq!(project.add_alternate_ending(id, 2), Some(3));
+        let track = &project.tracks[0];
+        assert_eq!(track.bar_count, 5);
+        assert_eq!(track.bar_mark_at(BAR * 2).ending, 1);
+        assert_eq!(track.bar_mark_at(BAR * 3).ending, 2);
+        assert_eq!(track.bar_mark_at(BAR * 4).ending, 0);
+        assert_eq!(order_of(track), [0, 1, 2, 0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn a_third_ending_makes_the_loop_play_three_times() {
+        let mut project = project_with_bars(4);
+        let id = project.tracks[0].id;
+        project.tracks[0].set_repeat_open(0, true);
+        project.tracks[0].set_repeat_close(BAR * 2, 1);
+        project.add_alternate_ending(id, 2).unwrap();
+        assert_eq!(project.add_alternate_ending(id, 3), Some(4));
+        let track = &project.tracks[0];
+        assert_eq!(track.bar_mark_at(BAR * 2).closes(), [2]);
+        assert_eq!(order_of(track), [0, 1, 2, 0, 1, 3, 0, 1, 4, 5]);
+    }
+
+    #[test]
+    fn an_ending_of_two_bars_is_played_whole() {
+        let mut project = project_with_bars(4);
+        let id = project.tracks[0].id;
+        project.tracks[0].set_repeat_open(0, true);
+        project.tracks[0].set_repeat_close(BAR, 1);
+        project.add_alternate_ending(id, 1).unwrap();
+        project.tracks[0].set_ending(BAR * 3, 2);
+        let layout = project.tracks[0].ending_layout(3).unwrap();
+        assert_eq!(layout.first, Some(1..2));
+        assert_eq!(layout.later, [(2, 2..4)]);
+        assert_eq!(order_of(&project.tracks[0]), [0, 1, 0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn endings_can_be_cleared_with_or_without_their_bars() {
+        let build = || {
+            let mut project = project_with_bars(4);
+            let id = project.tracks[0].id;
+            project.tracks[0].set_repeat_open(0, true);
+            project.tracks[0].set_repeat_close(BAR * 2, 1);
+            project.add_alternate_ending(id, 2).unwrap();
+            project.add_alternate_ending(id, 3).unwrap();
+            (project, id)
+        };
+        let (mut kept, id) = build();
+        assert!(kept.clear_alternate_endings(id, 2, false));
+        assert_eq!(kept.tracks[0].bar_count, 6);
+        assert!(kept.tracks[0].bar_marks.iter().all(|mark| mark.ending == 0));
+        assert!(!kept.clear_alternate_endings(id, 2, false));
+
+        let (mut removed, id) = build();
+        assert!(removed.clear_alternate_endings(id, 2, true));
+        assert_eq!(removed.tracks[0].bar_count, 4);
+        assert!(removed.tracks[0].bar_marks.iter().all(|mark| mark.ending == 0));
+    }
+
+    #[test]
+    fn deleting_one_ending_renumbers_the_ones_after_it() {
+        let mut project = project_with_bars(4);
+        let id = project.tracks[0].id;
+        project.tracks[0].set_repeat_open(0, true);
+        project.tracks[0].set_repeat_close(BAR * 2, 1);
+        project.add_alternate_ending(id, 2).unwrap();
+        project.add_alternate_ending(id, 3).unwrap();
+        assert!(project.delete_alternate_ending(id, 3));
+        let track = &project.tracks[0];
+        assert_eq!(track.bar_count, 5);
+        assert_eq!(track.bar_mark_at(BAR * 3).ending, 2);
+        assert!(project.delete_alternate_ending(id, 2));
+        assert!(project.tracks[0].bar_marks.iter().all(|mark| mark.repeat_close > 0 || mark.ending != 1));
+    }
+
+    #[test]
+    fn bars_outside_any_loop_have_no_endings() {
+        let project = project_with_bars(3);
+        assert!(project.tracks[0].ending_layout(1).is_none());
     }
 
     #[test]

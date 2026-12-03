@@ -13,7 +13,11 @@ mod import_musescore;
 pub mod midi;
 pub mod musescore;
 #[cfg(test)]
+mod ending_tests;
+#[cfg(test)]
 mod pitch_tests;
+#[cfg(test)]
+mod repeat_tests;
 pub mod score;
 pub mod tuxguitar;
 pub mod xml;
@@ -34,13 +38,26 @@ pub enum FormatError {
     UnsupportedFormat(String),
 }
 
+/// Every zstd frame starts with this number; MessagePack never does, so it
+/// tells a compressed .bwx from an older, uncompressed one.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+/// Compression level of a saved .bwx: the field names repeat all over a
+/// project, so a high level pays off, and saving is rare.
+const BWX_ZSTD_LEVEL: i32 = 19;
+
+/// The project as MessagePack with field names, compressed with zstd.
 pub fn encode_bwx(project: &BwxProject) -> Result<Vec<u8>, FormatError> {
     let payload = rmp_serde::to_vec_named(project)?;
-    Ok(payload)
+    Ok(zstd::bulk::compress(&payload, BWX_ZSTD_LEVEL)?)
 }
 
+/// Reads a .bwx, compressed or the older uncompressed kind.
 pub fn decode_bwx(bytes: &[u8]) -> Result<BwxProject, FormatError> {
-    let mut project: BwxProject = rmp_serde::from_slice(bytes)?;
+    let mut project: BwxProject = if bytes.starts_with(&ZSTD_MAGIC) {
+        rmp_serde::from_slice(&zstd::stream::decode_all(bytes)?)?
+    } else {
+        rmp_serde::from_slice(bytes)?
+    };
     project.ensure_slot_ids();
     Ok(project)
 }
@@ -230,6 +247,53 @@ mod tests {
             decoded.tracks[0].sound_chain[1].id
         );
         assert_eq!(decoded.tracks[0].bar_mark_at(bar).repeat_close, 2);
+    }
+
+    #[test]
+    fn bwx_round_trip_keeps_stacked_loops_and_endings() {
+        let mut project = BwxProject::demo();
+        let spans = project.tracks[0].bar_spans();
+        project.tracks[0].set_open_count(spans[0].start, 2);
+        project.tracks[0].set_closes(spans[1].start, &[1, 3]);
+        let id = project.tracks[0].id;
+        project.add_alternate_ending(id, 1).unwrap();
+        let decoded = decode_bwx(&encode_bwx(&project).unwrap()).unwrap();
+        assert_eq!(decoded, project);
+        let first = decoded.tracks[0].bar_mark_at(spans[0].start);
+        assert_eq!(first.open_count(), 2);
+        assert_eq!(decoded.tracks[0].bar_mark_at(spans[1].start).closes(), [1, 3]);
+        assert_eq!(decoded.tracks[0].bar_mark_at(spans[1].start).ending, 1);
+    }
+
+    #[test]
+    fn a_saved_bwx_is_compressed_and_older_uncompressed_files_still_open() {
+        let project = BwxProject::demo();
+        let raw = rmp_serde::to_vec_named(&project).unwrap();
+        let packed = encode_bwx(&project).unwrap();
+        assert!(packed.starts_with(&ZSTD_MAGIC));
+        assert!(packed.len() * 3 < raw.len(), "{} bytes packed, {} raw", packed.len(), raw.len());
+        assert_eq!(decode_bwx(&packed).unwrap(), project);
+        assert_eq!(decode_bwx(&raw).unwrap(), project);
+    }
+
+    #[test]
+    fn garbage_after_the_zstd_magic_is_an_error_not_a_panic() {
+        let mut bytes = ZSTD_MAGIC.to_vec();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert!(decode_bwx(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_bar_mark_from_an_older_file_loads_without_stacking() {
+        #[derive(serde::Serialize)]
+        struct OldMark {
+            at_tick: i64,
+            repeat_open: bool,
+            repeat_close: u16,
+        }
+        let bytes = rmp_serde::to_vec_named(&OldMark { at_tick: 960, repeat_open: true, repeat_close: 2 }).unwrap();
+        let mark: crate::core::project::BarMark = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!((mark.open_count(), mark.closes(), mark.ending), (1, vec![2], 0));
     }
 }
 

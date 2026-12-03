@@ -15,6 +15,116 @@ const HIT_RADIUS: f32 = 9.0;
 const CURVE_STEP: i8 = 10;
 /// Pixels a quarter tone is drawn tall over the score.
 const STRIP_PX_PER_QUARTER_TONE: f32 = 2.5;
+/// Height of a curve's label, kept clear on the side the curve peaks to.
+const CURVE_LABEL_ROOM: f32 = 12.0;
+/// Distance from the first string up to the line a bend rises from.
+const BEND_BASE_GAP: f32 = 8.0;
+/// Distance from the first string up to a tuplet bracket's line.
+pub(super) const TUPLET_BRACKET_GAP: f32 = 14.0;
+/// How far a palm mute mark goes above a tuplet bracket's line.
+const PALM_MUTE_ABOVE_TUPLET: f32 = 12.0;
+
+/// Distance from the first string up to a palm mute mark and its line: the
+/// usual height, or above the row's tuplet brackets when it has any.
+pub(super) fn palm_mute_gap(has_tuplets: bool) -> f32 {
+    if has_tuplets {
+        PALM_MUTE_HEIGHT.max(TUPLET_BRACKET_GAP + PALM_MUTE_ABOVE_TUPLET)
+    } else {
+        PALM_MUTE_HEIGHT
+    }
+}
+/// Space above and below a dive's own curve inside its room.
+const DIVE_PAD: f32 = 6.0;
+
+/// The room a row needs above its first string for bend curves, tremolo bar
+/// dives and tuplet brackets, measured from the curves in that row.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct PitchBand {
+    has_tuplets: bool,
+    has_palm_mute: bool,
+    /// Tallest rise of a bend, in pixels, or `None` without bends.
+    bend_rise: Option<f32>,
+    /// Tallest rise and deepest fall of a dive, in pixels, or `None`.
+    dive_extent: Option<(f32, f32)>,
+}
+
+impl PitchBand {
+    /// The band of the ticks `start..end` of `track`.
+    pub(super) fn of(track: &InstrumentTrack, start: Tick, end: Tick) -> Self {
+        let extent = |envelope: &PitchEnvelope| {
+            let rise = envelope.points.iter().map(|point| point.value).max().unwrap_or(0).max(0);
+            let fall = envelope.points.iter().map(|point| point.value).min().unwrap_or(0).min(0);
+            (f32::from(rise) * STRIP_PX_PER_QUARTER_TONE, f32::from(-fall) * STRIP_PX_PER_QUARTER_TONE)
+        };
+        let mut band = Self {
+            has_tuplets: track.tuplets.iter().any(|span| span.start >= start && span.start < end),
+            has_palm_mute: track
+                .notes
+                .iter()
+                .any(|note| note.effects.palm_mute && note.abs_tick >= start && note.abs_tick < end),
+            ..Self::default()
+        };
+        for note in &track.notes {
+            let Some(bend) = &note.effects.bend else {
+                continue;
+            };
+            if track.sounding_end(note) > start && note.abs_tick < end {
+                let rise = extent(bend).0;
+                band.bend_rise = Some(band.bend_rise.map_or(rise, |tallest| tallest.max(rise)));
+            }
+        }
+        for dive in track.tremolo_bar.iter().filter(|dive| dive.end() > start && dive.start < end) {
+            let (rise, fall) = extent(&dive.envelope);
+            band.dive_extent = Some(band.dive_extent.map_or((rise, fall), |(up, down)| (up.max(rise), down.max(fall))));
+        }
+        band
+    }
+
+    pub(super) fn has_palm_mute(&self) -> bool {
+        self.has_palm_mute
+    }
+
+    pub(super) fn has_tuplets(&self) -> bool {
+        self.has_tuplets
+    }
+
+    /// The line bends rise from, above the first string at `tab_y`. A tuplet
+    /// bracket takes the line nearest the string, so the curves clear it.
+    fn bend_base(&self, tab_y: f32) -> f32 {
+        tab_y - BEND_BASE_GAP - self.layers_top()
+    }
+
+    /// How far up the marks that sit between the string and the bends reach:
+    /// a palm mute (above the tuplet brackets, if any) or the brackets.
+    fn layers_top(&self) -> f32 {
+        if self.has_palm_mute {
+            palm_mute_gap(self.has_tuplets) + 7.0
+        } else if self.has_tuplets {
+            TUPLET_BRACKET_GAP
+        } else {
+            0.0
+        }
+    }
+
+    fn bend_room(&self) -> f32 {
+        self.bend_rise.map_or(0.0, |rise| BEND_BASE_GAP + self.layers_top() + rise + CURVE_LABEL_ROOM)
+    }
+
+    fn dive_room(&self) -> f32 {
+        self.dive_extent.map_or(0.0, |(rise, fall)| DIVE_PAD + rise + fall + CURVE_LABEL_ROOM + DIVE_PAD)
+    }
+
+    /// Height the row grows by, between its notation and its first string.
+    pub(super) fn height(&self) -> f32 {
+        self.bend_room() + self.dive_room()
+    }
+
+    /// The line dives hang from; the dive room sits above the bend room.
+    fn dive_base(&self, tab_y: f32) -> f32 {
+        let rise = self.dive_extent.map_or(0.0, |(rise, _)| rise);
+        tab_y - self.height() + DIVE_PAD + rise
+    }
+}
 
 /// What the pitch window edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,17 +773,19 @@ impl BetterWriterApp {
     }
 
     /// Draws the pitch curves of the track's bent notes and tremolo bar dives
-    /// that fall in `system`, over the strings: a bend rises from the line at
-    /// `y`, a dive hangs from the line above it.
+    /// that fall in `system`, in the room `PitchBand` reserves above the first
+    /// string at `tab_y`: a bend rises from its line, a dive hangs from the
+    /// line above it.
     pub(super) fn paint_pitch_envelopes(
         &self,
         painter: &egui::Painter,
         left: f32,
-        y: f32,
+        tab_y: f32,
         system: &StaffSystem,
         track: &InstrumentTrack,
     ) {
         let (start, end) = (system.start_tick, system.start_tick + system.tick_span());
+        let band = PitchBand::of(track, start, end);
         let x_at = |tick: Tick| {
             let tick = tick.clamp(start, end);
             if system.has_beat_layout() {
@@ -731,13 +843,13 @@ impl BetterWriterApp {
             if end_tick <= start || note.abs_tick >= end {
                 continue;
             }
-            draw(note.abs_tick, end_tick, y, bend);
+            draw(note.abs_tick, end_tick, band.bend_base(tab_y), bend);
         }
         for dive in &track.tremolo_bar {
             if dive.end() <= start || dive.start >= end {
                 continue;
             }
-            draw(dive.start, dive.end(), y - 26.0, &dive.envelope);
+            draw(dive.start, dive.end(), band.dive_base(tab_y), &dive.envelope);
         }
     }
 }
@@ -756,5 +868,80 @@ mod tests {
         assert_eq!(bend_label(6), "1 1/2");
         assert_eq!(bend_label(8), "2");
         assert_eq!(bend_label(-4), "-full");
+    }
+
+    fn plain_track() -> InstrumentTrack {
+        let mut project = BwxProject::demo();
+        let id = project.tracks[0].id;
+        let track = project.track_mut(id).unwrap();
+        track.notes.clear();
+        track.tuplets.clear();
+        track.tremolo_bar.clear();
+        track.clone()
+    }
+
+    #[test]
+    fn a_palm_mute_sits_above_the_bricks_and_the_tuplet_brackets() {
+        // Bricks reach 7 px above the first string.
+        assert!(palm_mute_gap(false) > 7.0 + 5.5, "clear of the bricks and its own text height");
+        assert!(palm_mute_gap(true) > TUPLET_BRACKET_GAP + 5.5, "and of the tuplet bracket's label");
+        assert!(palm_mute_gap(true) >= palm_mute_gap(false));
+    }
+
+    #[test]
+    fn a_bend_rises_above_a_palm_mute_in_the_same_row() {
+        let mut project = BwxProject::demo();
+        let id = project.tracks[0].id;
+        project.track_mut(id).unwrap().notes.clear();
+        let quarter = TICKS_PER_QUARTER;
+        let bent = project.insert_note(id, 0, quarter * 2, 0, 7).unwrap();
+        let track = project.track_mut(id).unwrap();
+        assert!(track.set_bend(bent, Some(PitchEnvelope::bend(quarter * 2, FULL_BEND))));
+        let bare = PitchBand::of(track, 0, quarter * 4);
+        assert!(!bare.has_palm_mute());
+        track.notes.iter_mut().for_each(|note| note.effects.palm_mute = true);
+        let muted = PitchBand::of(track, 0, quarter * 4);
+        assert!(muted.has_palm_mute());
+        assert_eq!(muted.height(), bare.height() + palm_mute_gap(false) + 7.0);
+        assert!(muted.bend_base(100.0) < 100.0 - palm_mute_gap(false));
+        assert!(!PitchBand::of(track, quarter * 4, quarter * 8).has_palm_mute());
+    }
+
+    #[test]
+    fn a_row_without_curves_needs_no_room() {
+        let track = plain_track();
+        assert_eq!(PitchBand::of(&track, 0, TICKS_PER_QUARTER * 4).height(), 0.0);
+    }
+
+    #[test]
+    fn a_dive_takes_room_for_its_depth_and_label() {
+        let mut track = plain_track();
+        let quarter = TICKS_PER_QUARTER;
+        track.add_dive(quarter, &PitchEnvelope::dive(quarter, FULL_BEND)).unwrap();
+        let band = PitchBand::of(&track, 0, quarter * 4);
+        let depth = f32::from(FULL_BEND) * STRIP_PX_PER_QUARTER_TONE;
+        assert_eq!(band.height(), DIVE_PAD * 2.0 + depth + CURVE_LABEL_ROOM);
+        assert_eq!(PitchBand::of(&track, quarter * 4, quarter * 8).height(), 0.0);
+        let tab_y = 200.0;
+        assert!(band.dive_base(tab_y) > tab_y - band.height());
+        assert!(band.dive_base(tab_y) + depth + CURVE_LABEL_ROOM <= tab_y);
+    }
+
+    #[test]
+    fn a_bend_rises_above_the_tuplet_bracket() {
+        let mut project = BwxProject::demo();
+        let id = project.tracks[0].id;
+        project.track_mut(id).unwrap().notes.clear();
+        let quarter = TICKS_PER_QUARTER;
+        let bent = project.insert_note(id, 0, quarter * 2, 0, 7).unwrap();
+        let track = project.track_mut(id).unwrap();
+        assert!(track.set_bend(bent, Some(PitchEnvelope::bend(quarter * 2, FULL_BEND))));
+        let bare = PitchBand::of(track, 0, quarter * 4);
+        let rise = f32::from(FULL_BEND) * STRIP_PX_PER_QUARTER_TONE;
+        assert_eq!(bare.height(), BEND_BASE_GAP + rise + CURVE_LABEL_ROOM);
+        track.tuplets.push(crate::core::tuplets::TupletSpan { start: quarter * 2, length: quarter, parts: 3 });
+        let with_bracket = PitchBand::of(track, 0, quarter * 4);
+        assert_eq!(with_bracket.height(), bare.height() + TUPLET_BRACKET_GAP);
+        assert!(with_bracket.bend_base(100.0) < 100.0 - TUPLET_BRACKET_GAP);
     }
 }

@@ -349,7 +349,7 @@ mod tests {
         project.insert_note(a, Q, Q, 0, 3).unwrap();
         let source = project.track_mut(a).unwrap();
         source.bar_count = 1;
-        source.bar_marks = vec![BarMark { at_tick: 0, repeat_open: true, repeat_close: 1 }];
+        source.bar_marks = vec![BarMark { at_tick: 0, repeat_open: true, repeat_close: 1, ..BarMark::default() }];
         let marks = ghost_marks(&project, a, b);
         let at: Vec<(i64, GhostKind)> = marks
             .iter()
@@ -370,7 +370,7 @@ mod tests {
     fn looped(project: &mut BwxProject, id: u64) {
         let track = project.track_mut(id).unwrap();
         track.bar_count = 1;
-        track.bar_marks = vec![BarMark { at_tick: 0, repeat_open: true, repeat_close: 1 }];
+        track.bar_marks = vec![BarMark { at_tick: 0, repeat_open: true, repeat_close: 1, ..BarMark::default() }];
     }
 
     fn unrolled(project: &BwxProject, source: u64, target: u64) -> bool {
@@ -381,7 +381,7 @@ mod tests {
     fn bar_zero_played(project: &mut BwxProject, id: u64, plays: u16) {
         let track = project.track_mut(id).unwrap();
         track.bar_count = 2;
-        track.bar_marks = vec![BarMark { at_tick: 0, repeat_open: true, repeat_close: plays - 1 }];
+        track.bar_marks = vec![BarMark { at_tick: 0, repeat_open: true, repeat_close: plays - 1, ..BarMark::default() }];
     }
 
     #[test]

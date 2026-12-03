@@ -41,6 +41,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "BetterWriter",
         options,
-        Box::new(|cc| Ok(Box::new(Shell::new(BetterWriterApp::new(cc))))),
+        Box::new(|cc| {
+            let mut app = BetterWriterApp::new(cc);
+            app.open_file_from_args();
+            Ok(Box::new(Shell::new(app)))
+        }),
     )
 }

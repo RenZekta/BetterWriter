@@ -232,6 +232,7 @@ fn bars_until(end: Tick, signatures: &mut [(Tick, TimeSignature)]) -> Result<Vec
             signature,
             repeat_open: false,
             repeat_close: 0,
+            ending: 0,
         });
         cursor += signature.measure_ticks();
         if bars.len() > MAX_BARS {

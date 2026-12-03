@@ -283,19 +283,60 @@ impl StringedVariant {
     }
 }
 
-/// Repeat signs on one bar of a track, keyed by the bar's first tick.
-/// `repeat_close` is how many extra times the region ends here is played
-/// (0 = no close sign), so a plain `|:  :|` plays its bars twice.
+/// Most loops that can open, and most that can close, on one bar.
+pub const MAX_STACKED_REPEATS: usize = 4;
+
+/// Repeat signs and the alternate ending of one bar of a track, keyed by the
+/// bar's first tick. `repeat_close` is how many extra times the region ends
+/// here is played (0 = no close sign), so a plain `|:  :|` plays its bars
+/// twice. Loops stack on a bar: `repeat_open` plus `extra_opens` loops open
+/// here, and `repeat_close` followed by `extra_closes` (inner loops first,
+/// zero ends the list) close here.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BarMark {
     pub at_tick: Tick,
     pub repeat_open: bool,
     pub repeat_close: u16,
+    #[serde(default)]
+    pub extra_opens: u8,
+    #[serde(default)]
+    pub extra_closes: [u16; MAX_STACKED_REPEATS - 1],
+    /// The alternate ending the bar belongs to, 0 for none.
+    #[serde(default)]
+    pub ending: u8,
 }
 
 impl BarMark {
     pub fn is_empty(&self) -> bool {
-        !self.repeat_open && self.repeat_close == 0
+        !self.repeat_open && self.repeat_close == 0 && self.ending == 0
+    }
+
+    /// How many loops open at this bar.
+    pub fn open_count(&self) -> u8 {
+        u8::from(self.repeat_open) + self.extra_opens
+    }
+
+    pub fn set_open_count(&mut self, count: u8) {
+        let count = count.min(MAX_STACKED_REPEATS as u8);
+        self.repeat_open = count > 0;
+        self.extra_opens = count.saturating_sub(1);
+    }
+
+    /// Extra plays of every loop that closes here, inner loop first.
+    pub fn closes(&self) -> Vec<u16> {
+        std::iter::once(self.repeat_close)
+            .chain(self.extra_closes)
+            .filter(|&plays| plays > 0)
+            .collect()
+    }
+
+    pub fn set_closes(&mut self, closes: &[u16]) {
+        let mut plays = closes.iter().copied().filter(|&plays| plays > 0);
+        self.repeat_close = plays.next().unwrap_or(0);
+        self.extra_closes = [0; MAX_STACKED_REPEATS - 1];
+        for (slot, value) in self.extra_closes.iter_mut().zip(plays) {
+            *slot = value;
+        }
     }
 }
 
